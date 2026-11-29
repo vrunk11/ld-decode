@@ -74,6 +74,7 @@ __all__ = [
     "sinc_lut",
     "video_band_lut",
     "noise_floor",
+    "flat_noise",
 ]
 
 _logger = logging.getLogger(__name__)
@@ -134,6 +135,19 @@ NOISE_LOW_HZ = 13.5e6
 #: The floor of the noise-floor estimate (a variance, in signal units
 #: squared).
 NOISE_FLOOR = 1e-12
+#: The weights between the inputs come from each input's noise in the video
+#: band, measured where the picture adds nothing to it (flat_noise): the
+#: start of the stream (``NOISE_SPAN`` virtual samples), every input read on
+#: the common timeline, on the carrier windows where the frequency is flat
+#: (the ``NOISE_FLAT`` flattest: sync tips, porches, flat picture).  The
+#: out-of-band floor reflects each capture's front end (its anti-alias
+#: filter, near the Nyquist frequency at 40 MHz), not the noise the picture
+#: is demodulated from: one capture weighed 0.39x another while its picture
+#: was the quieter.  An input with fewer than ``NOISE_MIN_WINDOWS`` windows
+#: there keeps its out-of-band floor.
+NOISE_SPAN = 1 << 21
+NOISE_FLAT = 0.25
+NOISE_MIN_WINDOWS = 256
 #: A paired line whose length differs from the primary's by more than this
 #: ratio is treated as a skip in that input (not covered).
 MAX_LINE_RATIO_DEV = 0.02
@@ -1563,6 +1577,83 @@ def noise_floor(read_fn: Callable[[int, int], np.ndarray], start: int, fs: float
     return max(sigma2, NOISE_FLOOR)
 
 
+def flat_noise(
+    reads: Sequence[tuple[np.ndarray, np.ndarray] | None], lag: int
+) -> list[float | None]:
+    """Each input's noise in the video band, where the picture adds nothing
+    to it: a variance in the band's own units, or None for an input with
+    fewer than ``NOISE_MIN_WINDOWS`` windows.
+
+    ``reads`` holds each input's analytic video band and coverage, all read
+    on the same span of the common timeline (None where an input is not
+    there).  Per ``CARRIER_WIN`` window, the window's mean energy less its
+    carrier power (carrier_measure, at the lag ``lag``) is its noise, plus
+    whatever of the picture decorrelates over the lag; on a window where the
+    carrier's frequency is flat, that is the noise.  The windows are the
+    ``NOISE_FLAT`` flattest (the spread of four sub-windows' mean
+    frequency), every input on the same windows, so on the same picture;
+    an input's windows are picked on another input's signal (the next one
+    measured), so no input is measured where its own noise happens to be
+    low.  The mean over the windows: the carrier-by-noise terms, as large
+    as the noise in one window, average out.
+    """
+    w = CARRIER_WIN
+    noise: dict[int, np.ndarray] = {}
+    spread: dict[int, np.ndarray] = {}
+    live: dict[int, np.ndarray] = {}
+    for i, read in enumerate(reads):
+        if read is None:
+            continue
+        band, covered = read
+        windows = (band.shape[0] - lag) // w
+        if windows < NOISE_MIN_WINDOWS:
+            continue
+        m = windows * w
+        x = band[lag : lag + m]
+        rl = (x * np.conj(band[:m])).reshape(windows, w).sum(axis=1)
+        e = (np.abs(x) ** 2).reshape(windows, w).sum(axis=1)
+        carrier, _ = carrier_measure(rl, e, w, QN_CARRIER)
+        noise[i] = e / w - carrier
+        step = np.angle(x * np.conj(band[lag - 1 : lag - 1 + m]))
+        spread[i] = step.reshape(windows, 4, w // 4).mean(axis=2).std(axis=1)
+        live[i] = (
+            covered[lag : lag + m].reshape(windows, w).all(axis=1)
+            & covered[:m].reshape(windows, w).all(axis=1)
+            & (e > 0.0)
+        )
+    measured = [i for i in noise if int(live[i].sum()) >= NOISE_MIN_WINDOWS]
+    out: list[float | None] = [None] * len(reads)
+    for k, i in enumerate(measured):
+        picker = measured[(k + 1) % len(measured)]
+        both = live[i] & live[picker]
+        if int(both.sum()) < NOISE_MIN_WINDOWS:
+            continue
+        flat = both & (spread[picker] <= np.quantile(spread[picker][both], NOISE_FLAT))
+        out[i] = float(np.mean(noise[i][flat]))
+    return out
+
+
+def noise_weights(
+    floors: Sequence[float], in_band: Sequence[float | None]
+) -> list[float]:
+    """The inputs' 1/sigma^2 weights: the primary's from its out-of-band
+    floor (``floors[0]``), every other input's scaled from it by the ratio
+    of their noises in the video band (``in_band``, flat_noise), so the
+    weights keep the floor's scale.  An input without an in-band measure
+    (or with a degenerate one) keeps its out-of-band floor; without the
+    primary's, every input does."""
+    ref = in_band[0] if in_band else None
+    if ref is None or not ref > 0.0:
+        return [1.0 / max(float(f), NOISE_FLOOR) for f in floors]
+    sigma2 = []
+    for f, b in zip(floors, in_band):
+        if b is not None and b > 0.0:
+            sigma2.append(max(float(floors[0]) * float(b) / float(ref), NOISE_FLOOR))
+        else:
+            sigma2.append(max(float(f), NOISE_FLOOR))
+    return [1.0 / v for v in sigma2]
+
+
 # --------------------------------------------------------------------------
 # The read-ahead buffer
 # --------------------------------------------------------------------------
@@ -1930,16 +2021,23 @@ class StackedSource:
         gain = float(np.sum(np.abs(self._hi[0]) ** 2))
         self._gain = gain
 
-        # The weights: 1/sigma^2 from each input's noise floor, measured
-        # where pass 0 first located it.
-        self.weight: list[float] = []
+        # The weights: 1/sigma^2, each input's out-of-band floor measured
+        # where pass 0 first located it; between the inputs, the ratio of
+        # their noises in the video band (noise_weights).
+        floors: list[float] = []
         for index, inp in enumerate(self.inputs):
             first = int(firsts[index]) if firsts[index] is not None else 0
             if self.cancel_xtal:
                 self._crystal[index] = self._detect_crystal(index, first)
-            sigma2 = noise_floor(self._readers[index], first, self.fs)
-            _logger.info("stack: %s noise floor %.4e (weight %.4e)", inp.path, sigma2, 1.0 / sigma2)
-            self.weight.append(1.0 / sigma2)
+            floors.append(noise_floor(self._readers[index], first, self.fs))
+        in_band = self._band_noises()
+        self.weight: list[float] = noise_weights(floors, in_band)
+        for index, inp in enumerate(self.inputs):
+            _logger.info(
+                "stack: %s noise floor %.4e, in the video band %s (weight %.4e)",
+                inp.path, floors[index],
+                "n/a" if in_band[index] is None else f"{in_band[index]:.4e}",
+                self.weight[index])
         self.afloor = [AMP_FLOOR * (gain / w) ** 0.5 for w in self.weight]
 
         if self.cancel_xtalk:
@@ -1963,6 +2061,26 @@ class StackedSource:
         if self.device == "opencl":
             self._gpu = self._open_device()
         self._cache = _ChunkCache(self._compute_chunk)
+
+    def _band_noises(self) -> list[float | None]:
+        """Each input's noise in the video band (flat_noise), on the
+        stream's first ``NOISE_SPAN`` samples, every input read on the
+        common timeline as a chunk reads it (its clock lines cleaned)."""
+        known = self._live.wait_cover(NOISE_SPAN)
+        n = NOISE_SPAN if known is None else min(NOISE_SPAN, int(known))
+        if n <= 0:
+            return [None] * len(self.inputs)
+        plan = _plan(self._live.slice(0, n), 0, n, self.inputs, self._readers)
+        reads: list[tuple[np.ndarray, np.ndarray] | None] = []
+        for i, span in enumerate(plan.inputs):
+            if span is None:
+                reads.append(None)
+                continue
+            if self._crystal[i] is not None:
+                self._clean_crystal(i, span)
+            _, band, covered = _read_input(span, self._sinc, self._hi_parts)
+            reads.append((band, covered))
+        return flat_noise(reads, self.lag)
 
     def _open_device(self) -> object:
         """The OpenCL backend, with the tables, the weights and the constants."""

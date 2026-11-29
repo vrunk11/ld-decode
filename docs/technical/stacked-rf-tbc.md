@@ -112,11 +112,64 @@ something:
   pass 0 aligns the captures to within a few hundredths of a radian.
 
 **The weights.** Each capture is weighted by `1/sigma^2`, the inverse of its
-noise floor measured in the band where nothing of the disc lives. On top of
-that, the adaptive weight follows the carrier's amplitude sample by sample,
+noise in the video band, where the picture is demodulated from. The noise
+is measured on the stream's first 2^21 samples, every capture read on the
+common timeline, on the carrier windows where the frequency is flat (the
+flattest quarter: sync tips, porches, flat picture): there a window's
+energy less its carrier power (the carrier measure) is the noise, not the
+picture. Every capture is measured on the same windows, so on the same
+picture, and a capture's windows are picked on another capture's signal,
+so none is measured where its own noise happens to be low. The primary
+keeps the scale of its floor out of band (16-19.5 MHz, where nothing of
+the disc lives); the others are scaled from it by the ratio of the band
+noises. A capture that is not on the stream's start keeps its own floor out
+of band.
+
+The floor out of band was the weight once. It reflects each capture's front
+end (its anti-alias filter, near the Nyquist frequency at 40 MHz), not its
+picture: on PAL captures a capture got 0.39x the weight of another while
+its picture was the quieter (1.73 against 1.93 IRE). On
+copy_2_stack_small_1-3 and the short-cable capture at 75 MHz, the floor out
+of band gives 1.000 / 1.068 / 1.212 / 1.508, the noise in the band
+1.000 / 1.022 / 0.979 / 1.187 (the same from four places in the stream to
+within 2-3 %).
+
+On top of that, the adaptive weight follows the carrier's amplitude sample by sample,
 so a capture that drops out stops contributing and the others carry the
 sample. The samples are normalised by the sum of the weights, so a stack
 never amplifies what it reads.
+
+**Measured on real captures.** Three reads of the same disc at 75 MHz
+(copy_2_stack_small_1-3), read on the common timeline as the stack reads
+them, each against the primary per window of 1024 to 4096 samples:
+
+- *the time alignment.* A window's residual time offset is the slope of the
+  cross-spectrum's phase over the carrier's band. Estimated on the two
+  halves of that band separately (independent noise, the same true offset),
+  the part the two estimates share, the true offset, has a spread of 0.08
+  to 0.10 sample (about 1.3 ns), and a median within 0.05 sample. A
+  0.3-sample offset added on purpose to every segment is measured as
+  0.29-0.38 by the same method, so the method sees offsets of that size.
+  At 4 MHz an offset of 0.1 sample keeps 99.9 % of the detail in a stack of
+  two. The larger spread a single estimate shows (0.2 to 0.5 sample,
+  growing with the window) is the estimator's own noise, not the timeline.
+  Pass 0's line positions are close enough that no further alignment is
+  worth its cost;
+- *the weights.* A capture's noise in the video band, taken alone over
+  every window, is mostly its picture: it moves by 10-15 % from one place
+  in the capture to another, and is about six times what white noise at the
+  floor out of band would give. The difference between two captures does
+  not measure it either: in the band the carrier is so far above the noise
+  that the 0.1-sample residual alignment decorrelates the captures as much
+  as their noises do. On the flat windows alone (above) it is each
+  capture's noise: a capture made twice as noisy in a test reads four times
+  the noise, whatever the picture;
+- *at 40 MHz.* The same three captures resampled to 40 MHz (polyphase
+  8/15, their first 6.7 s; no stack of real 40 MHz captures was at hand):
+  the true offset's spread is 0 to 0.084 sample (2.1 ns at most), a
+  0.3-sample offset added on purpose is measured as 0.36. At 4 MHz,
+  2.1 ns keeps 99.9 % of the detail in a stack of two. The weights from
+  the band noise are 1.000 / 0.983 / 0.981.
 
 The phase lock is applied to the **video band only**. The rest of each
 capture (the EFM and the analog audio carriers) is summed as read: a lock
@@ -952,6 +1005,12 @@ it is a measurement of the RF, and it is over long before the decode is.
 ## The limits
 
 - **One sample rate.** Every capture of a stack must be at the same rate.
+- **One glass master.** The captures of a stack are reads of the same
+  master. Two masters of the same title carry the same pictures, but not
+  the same FM: the picture sits otherwise in the line, so averaging their
+  RF doubles the edges (on PAL captures of three masters, a held-still
+  residual of 5.41 IRE against 3.33 for one capture alone). Those stack
+  after the decode, where the pictures, not the carriers, are compared.
 - **Only when asked for.** `--tbc_mode resample`, the reference's way, is
   the default whatever the input; the read-time TBC runs only with
   `--tbc_mode read`, which stacking several captures needs. Where it cannot

@@ -764,6 +764,104 @@ def test_the_fixed_mode_weighs_every_input_by_its_noise_weight():
     assert wsum[int(n / 2)] == pytest.approx(8.0)
 
 
+def _fm_band(rng, n, sigma, modulated=None):
+    """An analytic video band: a carrier whose frequency steps between flat
+    levels every 256 samples (sync tips, porches, flat picture), frequency
+    modulated by a fast tone where ``modulated`` (a boolean mask) says, plus
+    complex white noise of the standard deviation ``sigma``."""
+    levels = np.repeat(rng.uniform(0.18, 0.26, n // 256 + 1), 256)[:n]
+    freq = levels.copy()
+    if modulated is not None:
+        t = np.arange(n)
+        freq = freq + np.where(modulated, 0.04 * np.sin(2 * np.pi * 0.05 * t), 0.0)
+    phase = 2 * np.pi * np.cumsum(freq)
+    noise = (rng.standard_normal(n) + 1j * rng.standard_normal(n)) * sigma / np.sqrt(2)
+    return CARRIER_AMP * np.exp(1j * phase) + noise
+
+
+@pytest.mark.dsp
+def test_the_band_noise_is_each_inputs_own_noise_whatever_the_picture():
+    """flat_noise measures each input's noise in the video band on the
+    windows where the carrier is flat: two inputs of the same picture, one
+    twice as noisy, read four times the noise, though half the picture is
+    modulated (which a window's energy less its carrier power also reads)."""
+    rng = np.random.default_rng(41)
+    n = 1 << 17
+    lag = carrier_lag(FS)
+    # One picture for every input: the same levels and modulation.
+    modulated = np.repeat(rng.random(n // 1024 + 1) < 0.5, 1024)[:n]
+    bands = []
+    for sigma in (20.0, 40.0, 20.0):
+        clean = _fm_band(np.random.default_rng(7), n, 0.0, modulated)
+        noise = (rng.standard_normal(n) + 1j * rng.standard_normal(n)) * sigma / np.sqrt(2)
+        bands.append((clean + noise, np.ones(n, dtype=bool)))
+    noise = stack.flat_noise(bands, lag)
+    assert noise[1] / noise[0] == pytest.approx(4.0, rel=0.1)
+    assert noise[2] / noise[0] == pytest.approx(1.0, rel=0.1)
+
+
+@pytest.mark.dsp
+def test_the_band_noise_needs_enough_covered_windows():
+    """An input absent, or covering too few windows, has no band noise."""
+    rng = np.random.default_rng(43)
+    n = 1 << 16
+    lag = carrier_lag(FS)
+    band = _fm_band(rng, n, 20.0)
+    few = np.zeros(n, dtype=bool)
+    few[: stack.CARRIER_WIN * 10] = True
+    noise = stack.flat_noise(
+        [(band, np.ones(n, dtype=bool)), None, (band.copy(), few), (band.copy(), np.ones(n, dtype=bool))],
+        lag,
+    )
+    assert noise[0] is not None and noise[3] is not None
+    assert noise[1] is None and noise[2] is None
+
+
+def test_the_weights_keep_the_primarys_floor_and_the_band_noises_ratios():
+    """The primary weighs 1/its out-of-band floor; every other input that
+    has a band noise weighs that times the ratio of the band noises; an
+    input without one keeps its floor, and without the primary's band noise
+    every input does."""
+    w = stack.noise_weights([2.0, 8.0, 5.0], [10.0, 20.0, None])
+    assert w == pytest.approx([0.5, 0.25, 0.2])
+    assert stack.noise_weights([2.0, 8.0], [None, 20.0]) == pytest.approx([0.5, 0.125])
+
+
+def _with_front_end_noise(capture: StackInput, rng, sigma: float, lo_hz: float) -> StackInput:
+    """The capture with white noise of the standard deviation ``sigma``
+    added above ``lo_hz`` only: a front end noisier out of the band."""
+    n = capture.length
+    spectrum = np.fft.rfft(rng.standard_normal(n))
+    freqs = np.fft.rfftfreq(n, 1.0 / FS)
+    spectrum[freqs < lo_hz] = 0.0
+    extra = np.fft.irfft(spectrum, n)
+    extra *= sigma / extra.std()
+    samples = capture.read_fn(0, n) + extra
+
+    def read_fn(start: int, count: int) -> np.ndarray:
+        out = np.zeros(count, dtype=np.float64)
+        lo = max(0, int(start))
+        hi = min(n, int(start) + count)
+        if hi > lo:
+            out[lo - int(start) : hi - int(start)] = samples[lo:hi]
+        return out
+
+    return StackInput(path=capture.path + "+frontend", read_fn=read_fn, length=n)
+
+
+def test_a_front_end_noisier_out_of_the_band_keeps_its_weight(monkeypatch):
+    """Two captures of the same picture noise in the video band, one with a
+    front end far noisier above it (where the out-of-band floor is
+    measured): they weigh the same, not what their floors say."""
+    rng = np.random.default_rng(29)
+    plain = _capture(0.0, rng, 20.0)
+    noisy = _with_front_end_noise(_capture(0.37, rng, 20.0), rng, 60.0, 15.5e6)
+    floors = [noise_floor(c.read_fn, 0, FS) for c in (plain, noisy)]
+    assert floors[1] > 4.0 * floors[0]
+    source = _source(monkeypatch, [plain, noisy], [0.0, 0.37])
+    assert source.weight[1] / source.weight[0] == pytest.approx(1.0, rel=0.15)
+
+
 def test_the_fixed_weight_mode_uses_the_noise_weights(monkeypatch):
     """The "fixed" mode weighs every input by its 1/sigma^2 weight alone."""
     rng = np.random.default_rng(23)
