@@ -1052,10 +1052,21 @@ it is a measurement of the RF, and it is over long before the decode is.
   `--no_audio_carrier_cancel --no_crystal_lines --no_chroma_leak` reads the
   capture through the decoder's usual loader and keeps its bytes for a 40 MHz
   capture.
-- **What the cleaning costs.** The default resample cleans the RF in four
-  producer processes: with `-t 4`, `ve-monitor` decodes at 6.5 frames/s
-  against 8.4 left as it is, and `ggv1069-side1-outer` at 4.6 against 5.3;
-  the decode's processes peak at 2.6-3.0 GB against 1.25-1.3 GB.
+- **What the cleaning costs.** The default resample cleans the RF in as
+  many producer processes as the decode has demod threads (`-t`), four at
+  most: with `-t 4`, `ve-monitor` decodes at 6.5 frames/s against 8.4 left
+  as it is, and `ggv1069-side1-outer` at 4.6 against 5.3; the decode's
+  processes peak at 2.6-3.0 GB against 1.25-1.3 GB.
+
+  Before any frame, the cleaning sets itself up once, whatever the length:
+  on `ggv1011-side1-inner` (PAL, 30 frames, `-t 2`) about 15 s, of which
+  8.6 s go to the clock lines' checks over stretches of 8 frames, 2.1 s to
+  the decoder's filter the crosstalk is seen through, 1.9 s to the
+  crosstalk's constancy over the capture and 3 s to starting the producers.
+  On a cut of a second that set-up is most of the decode: on two cores, 44.5
+  s and 1.86 GB peak over the process tree against 13.0 s and 0.84 GB with
+  `--no_*`. Four producers on those two cores, as there were whatever `-t`
+  said, took 49.3 s and 2.77 GB; the output is the same to the byte.
 - **The field's position.** A field decoded from the virtual stream is
   reported at its position in that stream (`diskLoc`, `fileLoc` in the
   `.tbc.db`), where the reference reports the position in the primary

@@ -2567,11 +2567,14 @@ class StackedSource:
 #: capture (where there is picture), at most this far from its end.
 CLEAN_PROBE_TAIL = 1 << 22
 
-#: The cleaned source's producer processes, and the chunks it keeps ready
-#: ahead of the read: one producer cleans about 7 M samples/s, a resample
-#: decode on every core reads up to 14 M (ve-monitor, 10.5 frames/s), and
-#: producers on threads of the decoder's own process would hold its
-#: interpreter from the decode (as pass 0's scans would; see _scan).
+#: The cleaned source's producer processes at most, and the chunks it keeps
+#: ready ahead of the read: one producer cleans about 7 M samples/s, a
+#: resample decode on every core reads up to 14 M (ve-monitor, 10.5
+#: frames/s), and producers on threads of the decoder's own process would
+#: hold its interpreter from the decode (as pass 0's scans would; see
+#: _scan).  A decode given fewer threads gets as many producers (see
+#: CleanedSource's ``workers``): four on two cores fought the decode's own
+#: workers for them, and each holds its own interpreter and reader.
 CLEAN_WORKERS = 4
 CLEAN_AHEAD = 6
 
@@ -2793,8 +2796,9 @@ class CleanedSource(StackedSource):
 
     ``read_fn(start, count)`` reads the capture (zero outside it); ``length``
     is its length.  With ``open_reader``, a picklable factory of such a
-    reader, the chunks are cleaned by ``CLEAN_WORKERS`` processes, each with
-    its own reader; without it, by one thread of this process.  A detection
+    reader, the chunks are cleaned by ``workers`` processes (at most
+    ``CLEAN_WORKERS``, at least one), each with its own reader; without it,
+    by one thread of this process.  A detection
     that fails is an error, not a decode left uncleaned.
     """
 
@@ -2811,9 +2815,12 @@ class CleanedSource(StackedSource):
         path: str = "capture",
         open_reader: Callable[[], Callable[[int, int], np.ndarray]] | None = None,
         decoder_filter: tuple | None = None,
+        workers: int = CLEAN_WORKERS,
     ) -> None:
         self.device = "cpu"
         self._gpu = None
+        workers = max(1, min(CLEAN_WORKERS, int(workers)))
+        self.workers = workers
         self.inputs = [StackInput(path=path, read_fn=read_fn, length=int(length),
                                   open_reader=open_reader)]
         # Centred before it is cleaned, as the stacked source centres its
@@ -2861,7 +2868,7 @@ class CleanedSource(StackedSource):
                 # (the producers, numba's, the writer's), and a child forked
                 # while one of them holds a lock keeps it held forever.
                 self._pool = concurrent.futures.ProcessPoolExecutor(
-                    max_workers=CLEAN_WORKERS,
+                    max_workers=workers,
                     mp_context=multiprocessing.get_context("spawn"),
                     initializer=_clean_worker_init,
                     initargs=(open_reader, _crystal_params(self._crystal[0]), self._h0,
@@ -2869,7 +2876,7 @@ class CleanedSource(StackedSource):
                               self._dc[0], self._decoder_filter, self._xtalk_kept),
                 )
                 self._cache = _ChunkCache(self._compute_chunk, ahead=CLEAN_AHEAD,
-                                          workers=CLEAN_WORKERS)
+                                          workers=workers)
             else:
                 self._cache = _ChunkCache(self._compute_chunk)
         except BaseException:

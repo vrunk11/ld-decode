@@ -1032,7 +1032,19 @@ def resample_cleans(args, vid_standard):
             or (vid_standard != "PAL" and not args.no_chroma_leak))
 
 
-def build_cleaned_loader(filename, args, vid_standard, fs):
+def cleaning_workers(threads):
+    """The cleaned source's producer processes for a decode of ``threads``
+    demod workers: as many, up to stack.CLEAN_WORKERS, at least one; the
+    most without a count.  The producers and the demod workers share the
+    cores: four producers beside two workers fought them for two cores."""
+    from lddecode.stack import CLEAN_WORKERS
+
+    if threads is None:
+        return CLEAN_WORKERS
+    return max(1, min(CLEAN_WORKERS, int(threads)))
+
+
+def build_cleaned_loader(filename, args, vid_standard, fs, threads=None):
     """--tbc_mode resample's loader when the RF is cleaned first: the
     capture read at positions (fileio.open_capture), through the stacked
     source's cancellations on a timeline that maps each sample to itself
@@ -1061,6 +1073,7 @@ def build_cleaned_loader(filename, args, vid_standard, fs):
             path=filename,
             open_reader=functools.partial(open_capture_reader, filename),
             decoder_filter=decoder_filter,
+            workers=cleaning_workers(threads),
         )
     except BaseException:
         capture.close()
@@ -1221,7 +1234,8 @@ def main(args=None):
 
     if cleans:
         try:
-            loader = build_cleaned_loader(filename, args, vid_standard, capture_rate)
+            loader = build_cleaned_loader(filename, args, vid_standard, capture_rate,
+                                          threads=extra_options["threads"])
         except Exception as e:
             print(f"ERROR: --tbc_mode resample cannot clean the RF: {e} "
                   "(--no_audio_carrier_cancel --no_crystal_lines --no_chroma_leak "

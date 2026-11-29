@@ -403,3 +403,23 @@ def test_the_discs_own_lines_need_the_read_time_tbc():
     assert _parse("capture.s16", "out").disc_lines is False
     with pytest.raises(SystemExit):
         main.main(["capture.s16", "out", "--disc_lines"])
+
+
+def test_the_cleaning_producers_follow_the_decodes_threads(monkeypatch):
+    """The cleaned source gets as many producer processes as the decode has
+    demod threads (-t), up to stack.CLEAN_WORKERS and at least one: four
+    producers beside two demod threads fought them for two cores."""
+    from lddecode.stack import CLEAN_WORKERS
+
+    assert main.cleaning_workers(2) == 2
+    assert main.cleaning_workers(1) == 1
+    assert main.cleaning_workers(0) == 1
+    assert main.cleaning_workers(32) == CLEAN_WORKERS
+    assert main.cleaning_workers(None) == CLEAN_WORKERS
+
+    seen = []
+    monkeypatch.setattr(main, "LDdecode", _FakeDecoder)
+    monkeypatch.setattr(main, "init_logging", lambda name: logging.getLogger("lddecode-test"))
+    monkeypatch.setattr(main, "build_cleaned_loader", lambda *a, **k: seen.append(k.get("threads")))
+    main.main(["capture.s16", "out", "-t", "2"])
+    assert seen == [2]

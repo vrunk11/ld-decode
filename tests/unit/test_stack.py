@@ -1332,3 +1332,16 @@ def test_the_seek_reaches_the_stack_from_the_command_line():
     assert stack_seek(parser.parse_args(["in", "out", "-s", "100"]), fs, "PAL") == {
         "seek_sample": 200 * field}
     assert stack_seek(parser.parse_args(["in", "out"]), fs, "PAL") == {}
+
+
+def test_the_cleaned_sources_producers_are_bounded():
+    """However many producers it is asked for, the cleaned source runs at
+    least one and at most CLEAN_WORKERS."""
+    rf, _ = _xtalk_capture(0.02, n=40000)
+    for asked, kept in ((0, 1), (2, 2), (99, stack.CLEAN_WORKERS)):
+        source = stack.CleanedSource(_reader(rf), rf.size, 40e6, ntsc=True, workers=asked,
+                                     cancel_xtalk=False, cancel_xtal=False, cancel_leak=False)
+        try:
+            assert source.workers == kept
+        finally:
+            source.close()
