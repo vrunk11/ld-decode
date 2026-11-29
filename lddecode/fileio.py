@@ -158,6 +158,12 @@ def raw_layout(filename):
     return None
 
 
+#: _CAPTURE_LOCK_NOTE: a capture's reader serialises its reads.  A read is a
+#: seek and a read of one file (or one decoder) shared by every caller; two
+#: threads reading at once (the stacked source's pass 0 scans, when they are
+#: not given a reader of their own) would each read at the other's position.
+
+
 class RawCapture:
     """A fixed-width raw capture, read at absolute sample positions.
 
@@ -182,6 +188,9 @@ class RawCapture:
         self.dtype, self.width = layout
         self._file = open(filename, "rb")
         self._length = os.path.getsize(filename) // self.width
+        # One file position for every caller: a seek and the read after it
+        # go together (see _CAPTURE_LOCK_NOTE).
+        self._lock = threading.Lock()
 
     @property
     def length(self):
@@ -200,8 +209,9 @@ class RawCapture:
         hi = min(self._length, int(start) + int(count))
         if hi <= lo:
             return out
-        self._file.seek(lo * self.width)
-        data = np.fromfile(self._file, dtype=self.dtype, count=hi - lo)
+        with self._lock:
+            self._file.seek(lo * self.width)
+            data = np.fromfile(self._file, dtype=self.dtype, count=hi - lo)
         if self.dtype == "float32":
             data = data * 32768.0
         elif self.dtype == "int8":
@@ -213,9 +223,10 @@ class RawCapture:
 
     def close(self):
         """Close the file."""
-        if self._file is not None:
-            self._file.close()
-            self._file = None
+        with self._lock:
+            if self._file is not None:
+                self._file.close()
+                self._file = None
 
 
 #: The packed captures: samples and bytes per group.
@@ -242,6 +253,7 @@ class PackedCapture:
         self._load = load_packed_data_4_40 if ext == ".lds" else load_packed_data_3_32
         self._file = open(filename, "rb")
         self._length = os.path.getsize(filename) // group_bytes * per_group
+        self._lock = threading.Lock()
 
     @property
     def length(self):
@@ -255,15 +267,17 @@ class PackedCapture:
         hi = min(self._length, int(start) + int(count))
         if hi <= lo:
             return out
-        data = self._load(self._file, lo, hi - lo)
+        with self._lock:
+            data = self._load(self._file, lo, hi - lo)
         n = min(len(data), hi - lo)
         out[lo - int(start) : lo - int(start) + n] = data[:n]
         return out
 
     def close(self):
-        if self._file is not None:
-            self._file.close()
-            self._file = None
+        with self._lock:
+            if self._file is not None:
+                self._file.close()
+                self._file = None
 
 
 def compressed_length(filename):
@@ -339,6 +353,7 @@ class CompressedCapture:
         self.filename = filename
         self._loader = LoadLDF(filename)
         self._length = compressed_length(filename)
+        self._lock = threading.Lock()
 
     @property
     def length(self):
@@ -352,7 +367,8 @@ class CompressedCapture:
         hi = min(self._length, int(start) + int(count))
         if hi <= lo:
             return out
-        data = self._loader.read(None, lo, hi - lo)
+        with self._lock:
+            data = self._loader.read(None, lo, hi - lo)
         if data is None:
             raise IOError(f"{self.filename}: the stream ends before sample {hi}"
                           + (f" ({self._loader.failed})" if self._loader.failed else ""))
@@ -360,9 +376,10 @@ class CompressedCapture:
         return out
 
     def close(self):
-        if self._loader is not None:
-            self._loader._close()
-            self._loader = None
+        with self._lock:
+            if self._loader is not None:
+                self._loader._close()
+                self._loader = None
 
 
 def open_capture(filename):

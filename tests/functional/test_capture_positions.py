@@ -127,3 +127,38 @@ def test_a_compressed_captures_length_is_the_streams_not_its_headers(tmp_path, h
         np.testing.assert_array_equal(capture.read(samples.size - 500, 500), samples[-500:])
     finally:
         capture.close()
+
+
+@pytest.mark.parametrize("name", ["capture.s16", "capture.lds"])
+def test_reads_from_several_threads_at_once_read_their_own_positions(tmp_path, name):
+    """A capture's reader is one file position shared by every caller: the
+    stacked source's pass 0 scans read it from threads.  Reads from several
+    threads at once each get the samples at their own positions."""
+    import threading
+
+    rng = np.random.default_rng(5)
+    samples = rng.integers(0, 1024, size=4 * 4096)
+    path = tmp_path / name
+    if name.endswith(".lds"):
+        path.write_bytes(_pack(samples))
+    else:
+        samples.astype(np.int16).tofile(path)
+    capture = open_capture(str(path))
+    # What one caller alone reads (in the loader's own units).
+    want = capture.read(0, samples.size)
+    starts = rng.integers(0, samples.size - 64, size=2000)
+    wrong = []
+
+    def reader(part):
+        for start in starts[part::8]:
+            got = capture.read(int(start), 64)
+            if not np.array_equal(got, want[start : start + 64]):
+                wrong.append(int(start))
+
+    threads = [threading.Thread(target=reader, args=(k,)) for k in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    capture.close()
+    assert not wrong
