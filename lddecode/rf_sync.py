@@ -1282,6 +1282,7 @@ def locate(
     *,
     stop: Optional[Callable[[], bool]] = None,
     length: Optional[int] = None,
+    start: int = 0,
 ) -> Iterator[FieldRecord]:
     """Locate every field of a capture, straight from its RF.
 
@@ -1320,6 +1321,10 @@ def locate(
         with zeros past the end of the capture - the project's own raw
         capture reader does - never reports it, so it must pass the length
         here, or the scan never ends.
+    start : int, optional
+        Where the scan starts, in samples: rounded down to a multiple of
+        `CHUNK`, so the chunks fall where a scan from the capture's start
+        puts them, and the fields found past the first few are that scan's.
 
     Yields
     ------
@@ -1341,7 +1346,7 @@ def locate(
         offsets = tuple(k * step // 8 for k in range(8))
     reach = offsets[-1]
     tracker = _Tracker(fs, system)
-    own0 = 0
+    own0 = (max(0, int(start)) // CHUNK) * CHUNK
     total: Optional[int] = None if length is None else max(0, int(length))
     # The last broad pulse seen.  The reference resets it at every chunk
     # boundary, so the VBI candidate lines are the ones a few lines after a

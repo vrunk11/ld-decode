@@ -72,6 +72,10 @@ Seek to a precise frame number in the capture before starting decoding.
 - **Default:** -1 (disabled)
 - **Range:** Any non-negative integer
 - **Note:** More precise than `--start`; requires valid frame synchronization data
+- **Note:** With `--tbc_mode read` (a stack), each capture's line scan
+  starts a few frames before the frame, found by short scans of its frame
+  numbers, instead of from the capture's start: the decode starts in seconds
+  wherever the frame is. `--start` does the same from the primary's position.
 
 **Example:**
 ```bash

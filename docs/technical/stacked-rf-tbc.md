@@ -837,6 +837,36 @@ scans on threads to 1.94 once the scans in processes are over; they are over
 85 s after the start, having located 13.8 G samples. While they run, they
 hold most of the cores, and the stream runs slower.
 
+**Seeking: pass 0 starts where the decode does.** The stream is there only
+as far as pass 0 has located every capture, so a decode that seeks far in
+used to wait for pass 0 to scan everything before: on three full PAL
+captures in `.ldf`, a `--seek 2995` had not decoded its first field after an
+hour. With `--seek n`, each capture's scan now starts a few frames
+(`SEEK_LEAD_FRAMES`, 4) before frame n, where that capture holds it: a short
+scan at a guess reads the frame numbers there (the CAV picture number, or
+the CLV time code counted in frames, as the decoder reads them), and the
+guess moves by the frames still to go until a scan finds the frame
+(`find_frame`, as the decoder's own `--seek` does). With `-s` or
+`--start_fileloc`, the primary's scan starts that far before the sample the
+decoder starts at, and each other capture's before the frame found there. A
+capture where the frame is not found is scanned from its start, with a
+warning.
+
+A scan started part way in starts on the chunk grid of a scan from the
+capture's start, so it finds the same fields: on copy_2_stack_small_2, a
+scan from sample 300 M finds 81 fields, 80 of them identical to a scan from
+the start to the last bit; the first lacks its frame code, which the scan
+reads once locked, and is one of the lead frames. The stream keeps the
+primary's positions: before the primary's first located line it is the
+primary alone, which the decoder's seek may read on its way. What the
+source measures once (the weights, the clock lines) it measures from there,
+as it would on a cut of the capture there.
+
+On Diamond Time side 1 (a 20-minute CLV capture in `.ldf`, 28 GB, stacked
+with itself), `--seek 30000` (16:40) found the frame in each capture in two
+scans of about a second each, and the decode started on frame 30000 44 s
+after it was launched.
+
 The pairing is the reference's live one. A secondary capture's field is
 examined once that capture is finished or 16 fields past it; a primary field
 is laid down once every secondary knows its code, has been paired past it, or

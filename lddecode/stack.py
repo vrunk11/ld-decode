@@ -950,6 +950,7 @@ def locate_fields(
     ntsc: bool,
     stop: object = None,
     length: int | None = None,
+    start: int = 0,
 ) -> Iterable:
     """Locate the lines of one input, from its RF, field by field.
 
@@ -971,6 +972,9 @@ def locate_fields(
         The capture's length, in samples.  The scan stops there; without it
         the reader has to report the end of the capture by returning fewer
         samples than were asked for.
+    start : int, optional
+        Where the scan starts, in samples (rf_sync.locate rounds it down to
+        its chunk).
 
     Returns
     -------
@@ -979,7 +983,116 @@ def locate_fields(
     """
     from .rf_sync import locate, system_for
 
-    return locate(read_fn, fs, system_for(ntsc), stop=stop, length=length)
+    return locate(read_fn, fs, system_for(ntsc), stop=stop, length=length, start=start)
+
+
+def _scan_records(read_fn, fs, ntsc, stop, length, start):
+    """locate_fields, given ``start`` only where it is set."""
+    if start:
+        return locate_fields(read_fn, fs, ntsc, stop=stop, length=length, start=start)
+    return locate_fields(read_fn, fs, ntsc, stop=stop, length=length)
+
+
+#: --seek and -s on a stack (find_frame): the frames a probe scans, the
+#: probes before the search gives up, and how many frames before the target
+#: pass 0 starts (its first fields are found once it has locked).
+SEEK_PROBE_FRAMES = 6
+SEEK_TRIES = 8
+SEEK_LEAD_FRAMES = 4
+
+
+def _bcd(value: int) -> int:
+    """A BCD number; ValueError on a digit above 9 (decoder.decodeFrameNumber)."""
+    out = 0
+    scale = 1
+    while value:
+        digit = value & 0xF
+        if digit > 9:
+            raise ValueError("not a BCD digit")
+        out += digit * scale
+        scale *= 10
+        value >>= 4
+    return out
+
+
+def frame_number(code: Sequence[int], ntsc: bool) -> int | None:
+    """The frame number a field's frame code words give, as the decoder
+    reads it for --seek (decoder.decodeFrameNumber): the CAV picture
+    number, or a CLV time code's minutes, seconds and frame counted in
+    frames (30 a second on NTSC, 25 on PAL).  None for no number (a CLV
+    code without its seconds, lead-in, lead-out, no code)."""
+    fps = 30 if ntsc else 25
+    minutes = seconds = frame = None
+    for word in code:
+        word = int(word)
+        try:
+            if (word & 0xF0DD00) == 0xF0DD00:
+                minutes = _bcd(word & 0xFF) + _bcd((word >> 16) & 0xF) * 60
+            elif (word & 0xF00000) == 0xF00000:
+                return _bcd(word & 0x7FFFF)
+            elif (word & 0x80F000) == 0x80E000:
+                tens = ((word >> 16) & 0xF) - 0xA
+                if tens < 0:
+                    continue
+                seconds = _bcd((word >> 8) & 0xF) + 10 * tens
+                frame = _bcd(word & 0xFF)
+        except ValueError:
+            continue
+    if minutes is not None and seconds is not None:
+        return (minutes * 60 + seconds) * fps + frame
+    return None
+
+
+def _frame_len(fs: float, ntsc: bool) -> float:
+    """A frame's length at the capture's rate (samples)."""
+    return fs / (30000.0 / 1001.0 if ntsc else 25.0)
+
+
+def _probe(read_fn, fs, ntsc, length, at):
+    """The frames a short scan from ``at`` finds: ``(number, position of the
+    frame's first line)`` per field that carries a number."""
+    flen = _frame_len(fs, ntsc)
+    end = min(int(length), int(at + SEEK_PROBE_FRAMES * flen))
+    found = []
+    for rec in _scan_records(read_fn, fs, ntsc, None, end, int(at)):
+        number = frame_number(_frame_code(getattr(rec, "code", None) or ()), ntsc)
+        lines = _rec_lines(rec)
+        if number is None or not lines.size:
+            continue
+        # A second field starts half a frame into its frame.
+        found.append((number, float(lines[0]) - (0.0 if _rec_first(rec) else flen / 2.0)))
+    return found
+
+
+def frame_at(read_fn, fs: float, ntsc: bool, length: int, at: float) -> int | None:
+    """The number of the first numbered frame a short scan from ``at``
+    finds, or None."""
+    found = _probe(read_fn, fs, ntsc, length, max(0.0, float(at)))
+    return found[0][0] if found else None
+
+
+def find_frame(read_fn, fs: float, ntsc: bool, length: int, target: int) -> float | None:
+    """Where frame ``target`` starts in a capture (the position of its
+    first field's first line), found as the decoder's --seek finds it: a
+    short scan at a guess reads the frame numbers there, and the guess
+    moves by the frames still to go, until a scan finds the frame.  None
+    when ``SEEK_TRIES`` scans do not (no frame numbers, or not on this
+    capture)."""
+    flen = _frame_len(fs, ntsc)
+    span = SEEK_PROBE_FRAMES * flen
+    guess = target * flen
+    for _ in range(SEEK_TRIES):
+        guess = min(max(guess, 0.0), max(float(length) - span, 0.0))
+        found = _probe(read_fn, fs, ntsc, length, guess)
+        if not found:
+            return None
+        for number, pos in found:
+            if number == target:
+                return pos
+        # Aim a frame early, so the next scan has the target in its span.
+        estimates = [pos + (target - number) * flen for number, pos in found]
+        guess = float(np.median(estimates)) - flen
+    return None
 
 
 def _scan_process(
@@ -989,6 +1102,7 @@ def _scan_process(
     ntsc: bool,
     stop: object,
     records: object,
+    start: int = 0,
 ) -> None:
     """Pass 0 of one capture, in a process of its own.
 
@@ -1009,7 +1123,8 @@ def _scan_process(
 
         from .rf_sync import locate, system_for
 
-        for rec in locate(read_fn, fs, system_for(ntsc), stop=stop.is_set, length=length):
+        for rec in locate(read_fn, fs, system_for(ntsc), stop=stop.is_set, length=length,
+                          start=start):
             if stop.is_set():
                 break
             records.put(("rec", rec))
@@ -1926,6 +2041,8 @@ class StackedSource:
         device: str = "cpu",
         device_precision: str = "single",
         opencl_factory: Callable[..., object] | None = None,
+        seek_frame: int | None = None,
+        seek_sample: int | None = None,
     ) -> None:
         if device not in ("cpu", "opencl"):
             raise ValueError(f"unknown device {device!r}")
@@ -1974,6 +2091,10 @@ class StackedSource:
         self._readers = [_CentredReader(reader, dc, inp.length)
                          for reader, dc, inp in zip(self._readers, self._dc, self.inputs)]
 
+        # Where each input's pass 0 starts: the capture's start, or a few
+        # frames before where the decode seeks to (_scan_starts).
+        self._starts = self._scan_starts(seek_frame, seek_sample)
+
         # Pass 0: one line-locating scan per input, each on its own thread,
         # feeding the timeline as it goes.  It runs alongside the decode and
         # is stopped by close(), where the decode stops.
@@ -1997,6 +2118,52 @@ class StackedSource:
         except BaseException:
             self.close()
             raise
+
+    def _scan_starts(self, seek_frame: int | None, seek_sample: int | None) -> list[int]:
+        """Where each input's pass 0 starts.
+
+        From the capture's start, the stream is there only once pass 0 has
+        located every input up to where the decode reads, so a decode that
+        seeks far in (--seek, -s) waited for it to scan everything before.
+        With ``seek_frame`` (the frame --seek asks for), each input's scan
+        starts ``SEEK_LEAD_FRAMES`` frames before that frame (find_frame);
+        with ``seek_sample`` (where -s puts the decode in the primary), the
+        primary's starts that far before it, and the others' that far
+        before the frame found there.  An input where the frame is not
+        found is scanned from its start.  The stream keeps the primary's
+        positions: before the primary's first located line it is the
+        primary alone, which the decoder's seek may read, not stack.
+        """
+        n = len(self.inputs)
+        if seek_frame is None and not seek_sample:
+            return [0] * n
+        flen = _frame_len(self.fs, self.ntsc)
+        lead = SEEK_LEAD_FRAMES * flen
+        starts = [0] * n
+        target = seek_frame
+        if target is None:
+            starts[0] = max(0, int(seek_sample - lead))
+            target = frame_at(self._raw_readers[0], self.fs, self.ntsc,
+                              self.inputs[0].length, seek_sample)
+            if target is None:
+                _logger.warning("stack: no frame number at sample %d of %s; the other"
+                                " captures are scanned from their start",
+                                int(seek_sample), self.inputs[0].path)
+                return starts
+            todo = range(1, n)
+        else:
+            todo = range(n)
+        for i in todo:
+            pos = find_frame(self._raw_readers[i], self.fs, self.ntsc,
+                             self.inputs[i].length, int(target))
+            if pos is None:
+                _logger.warning("stack: frame %d not found in %s; scanned from its start",
+                                int(target), self.inputs[i].path)
+                continue
+            starts[i] = max(0, int(pos - lead))
+            _logger.info("stack: %s: frame %d at sample %d; pass 0 starts at %d",
+                         self.inputs[i].path, int(target), int(pos), starts[i])
+        return starts
 
     def _setup(self) -> None:
         """The filters, the weights and the crystal lines, once every input
@@ -2030,7 +2197,7 @@ class StackedSource:
             if self.cancel_xtal:
                 self._crystal[index] = self._detect_crystal(index, first)
             floors.append(noise_floor(self._readers[index], first, self.fs))
-        in_band = self._band_noises()
+        in_band = self._band_noises(int(firsts[0]))
         self.weight: list[float] = noise_weights(floors, in_band)
         for index, inp in enumerate(self.inputs):
             _logger.info(
@@ -2062,15 +2229,17 @@ class StackedSource:
             self._gpu = self._open_device()
         self._cache = _ChunkCache(self._compute_chunk)
 
-    def _band_noises(self) -> list[float | None]:
+    def _band_noises(self, s0: int) -> list[float | None]:
         """Each input's noise in the video band (flat_noise), on the
-        stream's first ``NOISE_SPAN`` samples, every input read on the
-        common timeline as a chunk reads it (its clock lines cleaned)."""
-        known = self._live.wait_cover(NOISE_SPAN)
-        n = NOISE_SPAN if known is None else min(NOISE_SPAN, int(known))
+        ``NOISE_SPAN`` samples of the stream from ``s0`` (the primary's
+        first located line: before it, the primary alone), every input read
+        on the common timeline as a chunk reads it (its clock lines
+        cleaned)."""
+        known = self._live.wait_cover(s0 + NOISE_SPAN)
+        n = NOISE_SPAN if known is None else min(NOISE_SPAN, int(known) - s0)
         if n <= 0:
             return [None] * len(self.inputs)
-        plan = _plan(self._live.slice(0, n), 0, n, self.inputs, self._readers)
+        plan = _plan(self._live.slice(s0, n), s0, n, self.inputs, self._readers)
         reads: list[tuple[np.ndarray, np.ndarray] | None] = []
         for i, span in enumerate(plan.inputs):
             if span is None:
@@ -2147,12 +2316,13 @@ class StackedSource:
             return
         live = self._live
         try:
-            for rec in locate_fields(
+            for rec in _scan_records(
                 self._raw_readers[index],
                 self.fs,
                 self.ntsc,
-                stop=live.stopped,
-                length=self.inputs[index].length,
+                live.stopped,
+                self.inputs[index].length,
+                self._starts[index],
             ):
                 if live.stopped():
                     break
@@ -2182,7 +2352,8 @@ class StackedSource:
             stop.set()
         proc = ctx.Process(
             target=_scan_process,
-            args=(inp.open_reader, inp.length, self.fs, self.ntsc, stop, records),
+            args=(inp.open_reader, inp.length, self.fs, self.ntsc, stop, records,
+                  self._starts[index]),
             name=f"stack-pass0-{index}",
             daemon=True,
         )

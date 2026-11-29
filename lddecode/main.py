@@ -998,12 +998,30 @@ def build_stacked_source(inputs, args, vid_standard):
             rf_out_dtype=capture_dtype(inputs[0]),
             device=args.device,
             device_precision=args.device_precision,
+            **stack_seek(args, fs, vid_standard),
         )
     except BaseException:
         for capture in files:
             capture.close()
         raise
     return StackedLoader(source, files), fs
+
+
+def stack_seek(args, fs, vid_standard):
+    """Where a stacked decode starts reading, for the stack's pass 0 to
+    start there too (StackedSource's seek_frame / seek_sample): the frame
+    --seek asks for, or the primary's sample where --start_fileloc or -s
+    puts the decoder (-s counts fields as the decoder's roughseek does).
+    Nothing for a decode from the start."""
+    if args.seek != -1:
+        return {"seek_frame": int(args.seek)}
+    if args.start_fileloc != -1:
+        return {"seek_sample": int(args.start_fileloc)}
+    if args.start > 0:
+        fps = 25.0 if vid_standard == "PAL" else 30000.0 / 1001.0
+        bytes_per_field = int(fs / (fps * 2)) + 1
+        return {"seek_sample": int(args.start * 2 * bytes_per_field)}
+    return {}
 
 
 def resample_cleans(args, vid_standard):

@@ -1179,3 +1179,156 @@ def test_the_cleaned_source_detects_the_clock_lines_a_quarter_in(monkeypatch):
                                  cancel_xtalk=False, cancel_xtal=True, cancel_leak=False)
     source.close()
     assert seen["start"] == 0
+
+
+# --------------------------------------------------------------------------
+# --seek and -s on a stack: where pass 0 starts
+# --------------------------------------------------------------------------
+
+
+def _bcd_word(number: int) -> int:
+    """``number`` in BCD."""
+    out, shift = 0, 0
+    while True:
+        out |= (number % 10) << shift
+        number //= 10
+        shift += 4
+        if not number:
+            return out
+
+
+def test_the_frame_number_is_read_as_the_decoder_reads_it():
+    """The CAV picture number (its PSC bit ignored), and a CLV time code's
+    minutes, seconds and frame in frames: 13:18.25 is frame 23965, as the
+    decoder reports it.  No number for minutes alone, lead-in or no code."""
+    assert stack.frame_number([0xF12345], ntsc=True) == 12345
+    assert stack.frame_number([0xF80123], ntsc=True) == 123
+    minutes = 0xF0DD00 | _bcd_word(13)
+    picture = 0x800000 | ((0xA + 1) << 16) | (0xE << 12) | (8 << 8) | _bcd_word(25)
+    assert stack.frame_number([minutes, picture], ntsc=True) == 23965
+    assert stack.frame_number([minutes, picture], ntsc=False) == (13 * 60 + 18) * 25 + 25
+    assert stack.frame_number([minutes], ntsc=True) is None
+    assert stack.frame_number([0x88FFFF], ntsc=True) is None
+    assert stack.frame_number([], ntsc=True) is None
+
+
+#: A capture's frames for the seek tests: CAV, frame ``k`` at
+#: ``lead_in + k * FRAME``, each with two fields.
+SEEK_FS = 40.0e6
+SEEK_FRAME = SEEK_FS / (30000.0 / 1001.0)
+
+
+def _numbered_locator(monkeypatch, captures, probes=None):
+    """locate_fields stood in by numbered frames: ``captures`` maps a
+    reader to ``(lead_in, frames)``; a scan yields the fields whose first
+    line lies in ``[start, length)``.  ``probes`` collects every scan's
+    start."""
+
+    def locate(read_fn, fs, ntsc, stop=None, length=None, start=0):
+        if probes is not None:
+            probes.append(start)
+        lead_in, frames = captures[read_fn]
+        for k in range(frames):
+            for field in range(2):
+                first = lead_in + k * SEEK_FRAME + field * SEEK_FRAME / 2.0
+                if first < start:
+                    continue
+                if length is not None and first >= length:
+                    return
+                yield _Record(first=field == 0, code=[0xF00000 | _bcd_word(k)],
+                              lines=[first + j * 1000.0 for j in range(4)])
+
+    monkeypatch.setattr(stack, "locate_fields", locate)
+
+
+def _reader_stub(start, count):
+    return np.zeros(count)
+
+
+@pytest.mark.parametrize("lead_in", [0.0, 3.3 * SEEK_FRAME, 250.7 * SEEK_FRAME])
+def test_a_frame_is_found_by_a_few_short_scans(monkeypatch, lead_in):
+    """find_frame finds where a frame starts, whatever the capture's
+    lead-in, in a few short scans, as the decoder's --seek does."""
+    probes = []
+    _numbered_locator(monkeypatch, {_reader_stub: (lead_in, 3000)}, probes)
+    length = int(lead_in + 3000 * SEEK_FRAME)
+    pos = stack.find_frame(_reader_stub, SEEK_FS, True, length, 2400)
+    assert pos == pytest.approx(lead_in + 2400 * SEEK_FRAME)
+    assert len(probes) <= stack.SEEK_TRIES
+
+
+def test_a_frame_the_capture_does_not_hold_is_not_found(monkeypatch):
+    """No frame numbers there, or a frame past the capture: None (the scan
+    then starts at the capture's start)."""
+    _numbered_locator(monkeypatch, {_reader_stub: (0.0, 300)})
+    length = int(300 * SEEK_FRAME)
+    assert stack.find_frame(_reader_stub, SEEK_FS, True, length, 5000) is None
+
+    def silent(read_fn, fs, ntsc, stop=None, length=None, start=0):
+        return iter(())
+
+    monkeypatch.setattr(stack, "locate_fields", silent)
+    assert stack.find_frame(_reader_stub, SEEK_FS, True, length, 100) is None
+
+
+def _seek_source(readers, lengths):
+    """A StackedSource with only what _scan_starts reads."""
+    source = object.__new__(StackedSource)
+    source.inputs = [StackInput(path=f"capture{i}", read_fn=r, length=n)
+                     for i, (r, n) in enumerate(zip(readers, lengths))]
+    source._raw_readers = list(readers)
+    source.fs = SEEK_FS
+    source.ntsc = True
+    return source
+
+
+def test_each_captures_pass_0_starts_a_few_frames_before_the_seek(monkeypatch):
+    """--seek: every capture's scan starts SEEK_LEAD_FRAMES before the
+    frame, where that capture holds it; -s: the primary's that far before
+    the sample, the others' before the frame found there; a capture without
+    the frame from its start; no seek, every capture from its start."""
+
+    def a(start, count):
+        return np.zeros(count)
+
+    def b(start, count):
+        return np.zeros(count)
+
+    def c(start, count):
+        return np.zeros(count)
+
+    lead_a, lead_b = 10.25 * SEEK_FRAME, 97.5 * SEEK_FRAME
+    _numbered_locator(monkeypatch, {a: (lead_a, 2000), b: (lead_b, 2000), c: (0.0, 50)})
+    lengths = [int(lead_b + 2000 * SEEK_FRAME)] * 2 + [int(50 * SEEK_FRAME)]
+    source = _seek_source([a, b, c], lengths)
+    lead = stack.SEEK_LEAD_FRAMES * SEEK_FRAME
+
+    starts = source._scan_starts(1500, None)
+    assert starts[0] == int(lead_a + 1500 * SEEK_FRAME - lead)
+    assert starts[1] == int(lead_b + 1500 * SEEK_FRAME - lead)
+    assert starts[2] == 0
+
+    at = int(lead_a + 1200.4 * SEEK_FRAME)
+    starts = source._scan_starts(None, at)
+    assert starts[0] == int(at - lead)
+    # A scan from there first finds frame 1200's second field.
+    assert starts[1] == int(lead_b + 1200 * SEEK_FRAME - lead)
+
+    assert source._scan_starts(None, None) == [0, 0, 0]
+
+
+def test_the_seek_reaches_the_stack_from_the_command_line():
+    """--seek gives the stack the frame; --start_fileloc the sample; -s the
+    sample at that many frames of fields (the decoder's roughseek); none,
+    nothing."""
+    from lddecode.main import build_parser, stack_seek
+
+    parser = build_parser()
+    fs = 40.0e6
+    assert stack_seek(parser.parse_args(["in", "out", "--seek", "2995"]), fs, "PAL") == {"seek_frame": 2995}
+    assert stack_seek(parser.parse_args(["in", "out", "--start_fileloc", "123456"]), fs, "NTSC") == {
+        "seek_sample": 123456}
+    field = int(fs / 50.0) + 1
+    assert stack_seek(parser.parse_args(["in", "out", "-s", "100"]), fs, "PAL") == {
+        "seek_sample": 200 * field}
+    assert stack_seek(parser.parse_args(["in", "out"]), fs, "PAL") == {}

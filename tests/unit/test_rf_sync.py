@@ -618,3 +618,25 @@ def test_field_record_carries_the_field():
     assert rec.code == (1, 2)
     assert rec.lines.size == 0
     assert rec.lines.dtype == np.float64
+
+
+def test_locate_from_a_later_start_finds_the_fields_a_scan_from_the_start_finds(
+    ntsc_system, ntsc_lines
+):
+    """A scan started part way in (the stack's pass 0 when the decode seeks)
+    starts on the chunk grid of a scan from the capture's start, so past its
+    first field it finds the same fields, line for line, and their codes."""
+    n = 8
+    per_frame = [[WORD_A, WORD_B, 0xF00000 | (k + 1)] for k in range(n)]
+    rf, _ = _synth_capture(ntsc_system, n_frames=n, words_per_frame=_words(n, ntsc_lines, per_frame))
+    assert rf.size > 2 * rf_sync.CHUNK
+    full = list(locate(_reader(rf), FS, ntsc_system, length=rf.size))
+    start = rf_sync.CHUNK + 12345
+    late = list(locate(_reader(rf), FS, ntsc_system, length=rf.size, start=start))
+    assert late and float(late[0].lines[0]) >= rf_sync.CHUNK - rf_sync.MARGIN
+    by_first = {round(float(r.lines[0])): r for r in full}
+    for rec in late[1:]:
+        twin = by_first[round(float(rec.lines[0]))]
+        assert np.array_equal(rec.lines, twin.lines)
+        assert rec.code == twin.code and rec.first == twin.first
+    assert len(late) >= len([r for r in full if r.lines[0] >= rf_sync.CHUNK]) - 1
