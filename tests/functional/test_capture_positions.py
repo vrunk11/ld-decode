@@ -162,3 +162,63 @@ def test_reads_from_several_threads_at_once_read_their_own_positions(tmp_path, n
         t.join()
     capture.close()
     assert not wrong
+
+
+def _counting_seeks(monkeypatch):
+    """av.open made to count the seeks of the containers it opens."""
+    av = pytest.importorskip("av", reason="PyAV is required for the FLAC reader")
+    real_open = av.open
+    seeks = []
+
+    class Counting:
+        def __init__(self, container):
+            self._container = container
+
+        def __getattr__(self, name):
+            return getattr(self._container, name)
+
+        def seek(self, *args, **kwargs):
+            seeks.append(args)
+            return self._container.seek(*args, **kwargs)
+
+        def __enter__(self):
+            self._container.__enter__()
+            return self
+
+        def __exit__(self, *args):
+            return self._container.__exit__(*args)
+
+    monkeypatch.setattr(av, "open", lambda *a, **k: Counting(real_open(*a, **k)))
+    return seeks
+
+
+@pytest.mark.parametrize("container", ["flac", "ogg"])
+def test_a_right_header_costs_one_seek(tmp_path, monkeypatch, container):
+    """A seek can be slow (no seek table, an Ogg container, a slow disk), so
+    a FLAC header whose count is right is checked with one seek, not
+    searched for; an Ogg stream's duration, the granule of its last page the
+    demuxer reads on opening, is taken without one."""
+    pytest.importorskip("av", reason="PyAV is required for the FLAC reader")
+    from lddecode.fileio import compressed_length
+
+    samples = np.random.default_rng(6).integers(-2000, 2000, size=1_500_001).astype(np.int16)
+    if container == "ogg":
+        # PyAV cannot mux FLAC into Ogg; ffmpeg does, as ld-compress --oga.
+        import shutil
+        import subprocess
+
+        ffmpeg = shutil.which("ffmpeg")
+        if ffmpeg is None:
+            pytest.skip("ffmpeg is required to write an Ogg FLAC capture")
+        raw = tmp_path / "capture.s16"
+        samples.tofile(raw)
+        path = tmp_path / "capture.raw.oga"
+        subprocess.run([ffmpeg, "-hide_banner", "-loglevel", "error", "-f", "s16le", "-ar", "40000",
+                        "-ac", "1", "-i", str(raw), "-c:a", "flac", "-f", "ogg", str(path)],
+                       check=True)
+    else:
+        path = tmp_path / "capture.flac"
+        _write_flac(path, samples)
+    seeks = _counting_seeks(monkeypatch)
+    assert compressed_length(str(path)) == samples.size
+    assert len(seeks) == (0 if container == "ogg" else 1)

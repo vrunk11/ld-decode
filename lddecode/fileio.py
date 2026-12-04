@@ -280,18 +280,43 @@ class PackedCapture:
                 self._file = None
 
 
-def compressed_length(filename):
-    """The number of samples in a compressed (.ldf/.flac) capture.
+#: compressed_length: where the search for a stream's end stops halving and
+#: reads the packets to the end instead (samples).
+LENGTH_READ_SPAN = 1 << 24
 
-    The header's count is where the search starts, not the answer: a FLAC
-    whose header could not be rewritten once encoded (written through a
-    pipe) can carry a count that is not the stream's - one 28 GB capture
-    says 16.8 s of a 20-minute stream.  The decoder reads such a file to its
-    end, so the end is found in the stream itself: a seek, then the first
-    frame decoded there and its position, doubling past the header's count
-    while the stream goes on, halving back, and the last stretch decoded to
-    the end.  (The decoder's own reader cannot be asked one sample at a
-    time near the end: it answers from what it holds.)
+
+def compressed_length(filename):
+    """The number of samples in a compressed (.ldf/.flac/.raw.oga) capture.
+
+    The header's count is checked, not taken: a FLAC whose header could not
+    be rewritten once encoded (written through a pipe) can carry a count
+    that is not the stream's - one 28 GB capture says 16.8 s of a 20-minute
+    stream.  The decoder reads such a file to its end, so the end is found
+    in the stream itself.
+
+    A seek can be slow (a FLAC without a seek table, an Ogg container, a
+    slow disk: a review measured from 44 s to over an hour for the search
+    this replaces, which made some thirty), so the search makes as few as
+    it can, and reads packets rather than decoding them:
+
+    - an Ogg container's duration is the granule of its last page, which
+      the demuxer reads when it opens the file: it is taken;
+    - a FLAC header that gives a count is checked with one seek: from just
+      before it, the packets must end exactly there;
+    - otherwise the end is bracketed from an estimate - the file's size over
+      the bytes per sample of its first packets (the start compresses
+      better: 22-24 % long on two 20-minute captures) - halved down to
+      ``LENGTH_READ_SPAN`` samples, and the packets read from there to the
+      end.
+
+    The end is the last packet's start plus its samples: the container's
+    duration (an Ogg page's granule gives the last one's exactly), or where
+    the container gives none (FLAC), the packet decoded; the FLAC parser
+    hands the last frame over without a time, so it starts where the one
+    before ended.
+    Decoded frames are not counted: after a seek near its end, an Ogg
+    stream's last frame can come out untrimmed, with a frame of padding
+    after it.
     """
     import av
 
@@ -299,49 +324,106 @@ def compressed_length(filename):
         stream = container.streams.audio[0]
         scale = stream.time_base * stream.sample_rate
 
-        def frame_at(sample):
-            """The frame a seek to `sample` lands on: (first sample, count),
-            or None past the end."""
+        def packets_from(sample):
+            """The stream's packets that hold data, from a seek to `sample`
+            (none past the end)."""
             try:
-                container.seek(int(sample / scale), stream=stream, any_frame=False, backward=True)
+                container.seek(int(max(sample, 0) / scale), stream=stream, any_frame=False,
+                               backward=True)
             except av.error.FFmpegError:
-                return None
-            for frame in container.decode(stream):
-                if frame.pts is None:
-                    return None
-                return int(frame.pts * scale), frame.samples
-            return None
+                return
+            for packet in container.demux(stream):
+                if packet.size:
+                    yield packet
 
-        def inside(sample):
-            found = frame_at(sample)
-            return found is not None and found[0] + found[1] > sample
+        def goes_on_after(sample):
+            """Whether a packet of the stream starts after `sample`."""
+            for packet in packets_from(sample):
+                if packet.pts is not None and int(packet.pts * scale) > sample:
+                    return True
+            return False
+
+        def samples_in(packet):
+            """A packet's samples: the container's duration, else decoded."""
+            if packet.duration:
+                return int(packet.duration * scale)
+            try:
+                return sum(frame.samples for frame in stream.codec_context.decode(packet))
+            except av.error.FFmpegError:
+                return 0
+
+        def end_from(sample, limit=None):
+            """Where the stream ends, from the packets after a seek to
+            `sample`: each packet's start (its time; the FLAC parser hands
+            the last frame over without one, so where the one before
+            ended) plus its samples.  None when a packet starts at `limit`
+            or later, or there is none."""
+            end = None
+            for packet in packets_from(sample):
+                if packet.pts is not None:
+                    start = int(packet.pts * scale)
+                elif end is not None:
+                    start = end
+                else:
+                    continue
+                if limit is not None and start >= limit:
+                    return None
+                end = start + samples_in(packet)
+            return end
 
         claimed = int(stream.duration * scale) if stream.duration is not None else 0
-        lo, guess = 0, max(claimed, 1 << 20)
-        if inside(guess):
-            lo, step = guess, guess
-            while inside(lo + step):
+        if claimed > 0 and "ogg" in container.format.name.split(","):
+            # Not a header: the Ogg demuxer reads the granule of the file's
+            # last page when it opens it.  (Its packets after a seek near
+            # the end are not to be counted on: the last can come out
+            # untrimmed, with one of padding after it.)
+            return claimed
+        if claimed > 0 and end_from(claimed - 1, claimed) == claimed:
+            return claimed
+
+        # The estimate: the file's size over the first packets' bytes per
+        # sample.
+        guess = max(claimed, 1 << 20)
+        try:
+            first = last = None
+            for count, packet in enumerate(packets_from(0)):
+                if packet.pts is None or packet.pos is None or packet.pos < 0:
+                    continue
+                if first is None:
+                    first = packet
+                last = packet
+                if count >= 256:
+                    break
+            if first is not None and last is not first:
+                span = int((last.pts + (last.duration or 0) - first.pts) * scale)
+                size = last.pos + last.size - first.pos
+                if span > 0 and size > 0:
+                    guess = max(int(os.path.getsize(filename) * span / size), 1 << 20)
+        except (av.error.FFmpegError, OSError):
+            pass
+
+        step = max(guess // 8, LENGTH_READ_SPAN)
+        if goes_on_after(guess):
+            lo = guess
+            while goes_on_after(lo + step):
                 lo += step
                 step *= 2
             hi = lo + step
         else:
             hi = guess
-        while hi - lo > 1 << 16:
+            lo = max(hi - step, 0)
+            while lo > 0 and not goes_on_after(lo):
+                hi = lo
+                step *= 2
+                lo = max(hi - step, 0)
+        while hi - lo > LENGTH_READ_SPAN:
             mid = (lo + hi) // 2
-            if inside(mid):
+            if goes_on_after(mid):
                 lo = mid
             else:
                 hi = mid
-        found = frame_at(lo)
-        if found is None:
-            return 0
-        container.seek(int(found[0] / scale), stream=stream, any_frame=False, backward=True)
-        end = found[0]
-        for frame in container.decode(stream):
-            if frame.pts is not None:
-                end = int(frame.pts * scale)
-            end += frame.samples
-        return end
+        end = end_from(lo)
+        return end if end is not None else 0
 
 
 class CompressedCapture:
