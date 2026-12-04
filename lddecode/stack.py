@@ -1151,7 +1151,7 @@ class _InputSpan:
     the input does not cover the segment) and ``slope`` (input samples per
     virtual sample), from the ideal time ``s0``.  A sample's position is then
     ``a0[k] + ((s0 + j) - seg_t0[k]) * slope[k]``, which the kernels compute
-    themselves, on the host or on the device, as the reference does.
+    themselves, as the reference does.
     """
 
     raw: np.ndarray
@@ -1327,7 +1327,7 @@ def _plan(
             a1 = np.where(bad | ~np.isfinite(a1), np.nan, a1)
         slope = (a1 - a0) / span_width
         # A segment the input does not cover at both ends is not covered
-        # (the device tests a0 alone).
+        # (the kernels test a0 alone).
         a0 = np.where(np.isfinite(slope), a0, np.nan)
         live = used & np.isfinite(a0)
         if not live.any():
@@ -2048,15 +2048,6 @@ class StackedSource:
         by default: no disc measured so far carries one.
     rf_out : str | None
         Where to write the RF the decoder reads, as s16.
-    device : str
-        "cpu" (every core) or "opencl": the read and the combination on an
-        OpenCL device, as the reference's ``--device opencl``.
-    device_precision : str
-        The device's precision, "single" (the default) or "double".
-    opencl_factory : callable, optional
-        Builds the device backend (default
-        :class:`lddecode.stack_opencl.StackOpenCL`); the seam the tests
-        substitute.
     rf_out_dtype : str
         The primary capture's sample type (as ``fileio.RAW_LAYOUTS`` names
         it): an unsigned capture's offset is taken out of the ``--rf_out``
@@ -2080,24 +2071,13 @@ class StackedSource:
         decoder_filter: tuple | None = None,
         rf_out: str | None = None,
         rf_out_dtype: str = "int16",
-        device: str = "cpu",
-        device_precision: str = "single",
-        opencl_factory: Callable[..., object] | None = None,
         seek_frame: int | None = None,
         seek_sample: int | None = None,
     ) -> None:
-        if device not in ("cpu", "opencl"):
-            raise ValueError(f"unknown device {device!r}")
         if not inputs:
             raise ValueError("the stack needs at least one capture")
         if stack_weight not in ("adaptive", "fixed"):
             raise ValueError(f"unknown stack weight {stack_weight!r}")
-        if device_precision not in ("double", "single"):
-            raise ValueError(f"unknown device precision {device_precision!r}")
-        self.device = device
-        self.device_precision = device_precision
-        self._opencl_factory = opencl_factory
-        self._gpu = None
         self.inputs = list(inputs)
         self.fs = float(fs)
         self.ntsc = bool(ntsc)
@@ -2282,9 +2262,6 @@ class StackedSource:
                 start=int(firsts[0]),
             )
 
-        self._gpu = None
-        if self.device == "opencl":
-            self._gpu = self._open_device()
         self._cache = _ChunkCache(self._compute_chunk)
 
     def _band_levels(self, s0: int) -> list[tuple[float, float] | None]:
@@ -2315,31 +2292,6 @@ class StackedSource:
         adaptive mode multiplies by each input's carrier amplitude sample by
         sample, or the fixed mode's (fixed_weights)."""
         return self.fixed_weight if self.stack_weight == "fixed" else self.weight
-
-    def _open_device(self) -> object:
-        """The OpenCL backend, with the tables, the weights and the constants."""
-        factory = self._opencl_factory
-        if factory is None:
-            from .stack_opencl import StackOpenCL as factory
-        constants = {
-            "PHASES": SINC_PHASES,
-            "SINC_TAPS": SINC_TAPS,
-            "HI_TAPS": HI_TAPS,
-            "LOCK_WIN": LOCK_WIN,
-            "CARRIER_WIN": CARRIER_WIN,
-        }
-        constants.update({name: globals()[name] for name in PARAM_NAMES})
-        return factory(
-            self._sinc,
-            self._hi,
-            self._combine_weights(),
-            self.afloor,
-            constants,
-            lag=self.lag,
-            adaptive=self.stack_weight == "adaptive",
-            want_band=self._wants_band(),
-            double=self.device_precision == "double",
-        )
 
     @property
     def length(self) -> int:
@@ -2486,12 +2438,6 @@ class StackedSource:
         timeline = self._live.slice(s0 - margin, n + 2 * margin)
         plan = _plan(timeline, s0 - margin, n + 2 * margin, self.inputs, self._readers)
         length = n + 2 * margin
-        if self._gpu is not None:
-            for i, span in enumerate(plan.inputs):
-                if span is not None and self._crystal[i] is not None:
-                    self._clean_crystal(i, span)
-            out, combined = self._gpu.run(plan, margin, n)
-            return self._finish_chunk(s0, out, combined)
         reads = []
         for i, span in enumerate(plan.inputs):
             if span is None:
@@ -2882,8 +2828,6 @@ class CleanedSource(StackedSource):
         decoder_filter: tuple | None = None,
         workers: int = CLEAN_WORKERS,
     ) -> None:
-        self.device = "cpu"
-        self._gpu = None
         workers = max(1, min(CLEAN_WORKERS, int(workers)))
         self.workers = workers
         self.inputs = [StackInput(path=path, read_fn=read_fn, length=int(length),

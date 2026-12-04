@@ -112,26 +112,6 @@ def build_parser():
              "cancelled by default, in either --tbc_mode)",
     )
     parser.add_argument(
-        "--device",
-        dest="device",
-        choices=("cpu", "opencl"),
-        default="cpu",
-        help="where the decoder demodulates the RF, and where --tbc_mode read "
-             "reads and combines the captures: 'cpu' (every core, the default) "
-             "or 'opencl' (a GPU; needs pyopencl).  The GPU's demodulation "
-             "agrees with the CPU's to 1 Hz, not bit for bit",
-    )
-    parser.add_argument(
-        "--device_precision",
-        "--device-precision",
-        dest="device_precision",
-        choices=("single", "double"),
-        default="single",
-        help="the precision of --device opencl: 'single' (the default; a "
-             "consumer GPU's double precision is a small fraction of its "
-             "single) or 'double' (the host's precision)",
-    )
-    parser.add_argument(
         "--rf_out",
         "--rf-out",
         dest="rf_out",
@@ -758,11 +738,6 @@ def build_options(args, core_count=None):
     # source's code (build_stacked_source, build_cleaned_loader): nothing
     # for the decoder to do.
 
-    # --device opencl demodulates the blocks on the GPU too (demod_opencl),
-    # in either mode, as it reads and combines the stack's captures there.
-    if getattr(args, "device", "cpu") == "opencl":
-        extra_options["DemodDevice"] = "opencl"
-
     if vid_standard == "PAL" and args.AC3:
         print("ERROR: AC3 audio decoding is only supported for NTSC")
         sys.exit(1)
@@ -996,8 +971,6 @@ def build_stacked_source(inputs, args, vid_standard):
             decoder_filter=decoder_filter,
             rf_out=args.rf_out,
             rf_out_dtype=capture_dtype(inputs[0]),
-            device=args.device,
-            device_precision=args.device_precision,
             **stack_seek(args, fs, vid_standard),
         )
     except BaseException:
@@ -1257,8 +1230,8 @@ def main(args=None):
             sys.exit(1)
         # The virtual stream is at the captures' own rate.
         decoder_inputfreq = fs / 1e6
-        logger.info("Read-time TBC: %d capture(s) at %g MHz, %s weights, on %s",
-                    len(inputs), fs / 1e6, args.stack_weight, args.device)
+        logger.info("Read-time TBC: %d capture(s) at %g MHz, %s weights",
+                    len(inputs), fs / 1e6, args.stack_weight)
 
     ldd = LDdecode(
         filename,

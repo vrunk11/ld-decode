@@ -649,8 +649,10 @@ the stack of eighteen captures.
   samples, this port's over a chunk of 2^21: the same sums, rounded
   differently, to about 1e-13.
 - **The features the reference does not have.** The `.rfx` container and
-  `--recompute-tbc` are not ported, nor the `--preset` choice (the GPU's
-  precision is `--device_precision` instead).
+  `--recompute-tbc` are not ported, nor the `--preset` choice. Nor is the
+  reference's OpenCL path (the read, the combination and the demodulation on
+  a GPU): it is left to a change of its own, and everything here runs on the
+  CPU.
 
 ## What the branch adds, and what rev 8 adds
 
@@ -682,9 +684,8 @@ Two of the fixes (`e923c39`, `58f28bc`, the input rate in the EFM PLL and in the
 `.efm` band-pass) are already in the branch's `main`. The PAL parity work
 (`13610d5`, `d1a7555`, `a24df84`) and the OpenCL demodulator (`e09bbf3`) sit in
 the branch's other branches, and are not in `upstream/main`. This port keeps
-the PAL work out of scope (the Python decoder already has the PAL path); the
-OpenCL demodulator is ported, on rev 8's `demodblock` (see "The demodulator on
-the GPU").
+the PAL work out of scope (the Python decoder already has the PAL path), and
+the OpenCL demodulator too (a change of its own).
 
 ### What rev 8 has that the reference port does not
 
@@ -1047,86 +1048,29 @@ on (32 threads, NumPy 2.5, Numba 0.68):
 
 The plan no longer builds every sample's position: it hands each capture's
 per-segment law (`a0`, `slope`) to the kernels, which compute the positions
-themselves, as the reference's GPU kernel does, and the span each capture is
+themselves, as the reference's kernels do, and the span each capture is
 read over comes from the segments' ends. The audio crosstalk's narrow bands
 and correction, and the measure of the clock lines on each super-block (one
 pass over the samples for every line), are compiled kernels as well.
 
-| captures | one core, vectorised | every core | OpenCL, double | OpenCL, single |
-| --- | --- | --- | --- | --- |
-| 3 | 0.64 M samples/s | **5.5 M samples/s** | 5.7 M samples/s | **6.7 M samples/s** |
-| 18 | - | **2.0 M samples/s** | 1.7 M samples/s | **3.2 M samples/s** |
-
-## On a GPU: `--device opencl`
-
-As in the reference, `--device opencl` reads every capture at its own
-positions and combines them on an OpenCL device (`lddecode/stack_opencl.py`,
-the reference's kernels less the 16-bit code input of its `.rfx` archives).
-The clock lines are subtracted on the host before the samples are sent, and
-the cancellations run on the host after. The positions are computed on the
-device in double precision from each segment's law; the dot products and the
-combination run in `--device_precision single` (the default) or `double`.
-
-Measured on the synthetic captures above, against the host's compiled path:
-the double precision stream differs by 9e-5 rms over a signal of 2206 (147 dB
-down; 71 % of the float32 samples are the same bit for bit), the single
-precision one by 2.5e-4 rms (139 dB down). On a consumer GPU, whose double
-precision runs at a small fraction of its single precision, `double` is no
-quicker than the host; `single` is the one that pays, and pays most with many
-captures, since the read and the combination grow with them while the rest
-does not. It needs pyopencl (`pip install 'ld-decode[opencl]'`) and an OpenCL
-driver; the GPU with the most compute units is taken, or the one
-`PYOPENCL_CTX` names. In the Nix environment pyopencl comes with the package
-and the development shell, where nixpkgs builds it; outside NixOS, point its
-driver loader at the system's drivers with `OCL_ICD_VENDORS=/etc/OpenCL/vendors`.
-
-### The demodulator on the GPU
-
-`--device opencl` also runs the decoder's block demodulation on the device,
-in either mode (`lddecode/demod_opencl.py`), as the reference's `--gpu-fast`
-runs its 7.4 decoder's: rev 8's `demodblock`, a batch of blocks at a time.
-On the device: the block's FFT, the RF high-pass and EFM products and their
-inverses, the video band (RF video filter, PAL carrier notch, MTF), its
-inverse at half rate, the discriminator, and the video channels' filters
-(the crosstalk is taken out of the RF before the decoder reads it). On the host: the PAL carriers' presence and the
-analog audio's first stage, read off the block's spectrum by `demodblock`'s
-own code (`RFDecode.audio_stage1`). The FFTs are radix-8/4/2 Stockham
-transforms with twiddles tabulated in double precision, and the precision
-is the host's: double up to the discriminator, single for the video
-channels, after it has been centred on blanking.
-
-The decoder hands the device whole windows (`RFDecode.demodblocks`): the
-read of a field's window in the main process, and in each worker process
-the blocks of its field job not yet in its cache. The CPU stays the
-reference and the fallback: the opt-in RF echo cancellation and the V4300D
-coherent subtraction run there, and a device that cannot be opened or fails
-sends the blocks back to it, once, with a warning.
-
-Against the CPU, on 64 blocks of `ggv1069-side1-outer` (NTSC) and
-`ggv1011-side1-middle` (PAL): the video channels within 1 Hz
-(a float32 ulp at the carrier's frequency), `demod_raw` the same, the RF
-high-pass, the EFM and the analog audio the same; 0.66-0.76 ms a block on an
-RTX 5080 Laptop GPU against 4 ms on one core. A whole decode differs in
-0.01-0.02 % of its output samples, by 1 LSB. On one thread ve-monitor decodes
-at 7.2 frames/s against 3.8; on every core both reach 8.1, where the main
-process, which validates and writes the fields, is the limit.
+| captures | one core, vectorised | every core |
+| --- | --- | --- |
+| 3 | 0.64 M samples/s | **5.5 M samples/s** |
+| 18 | - | **2.0 M samples/s** |
 
 ## On the real captures, after the changes above
 
 The eighteen captures of the reference stack (NTSC, 75 MHz, 10 s each, 13.8 G
-samples in all), with the three corrections on, on a 32-thread CPU and an
-RTX 5080 laptop GPU:
+samples in all), with the three corrections on, on a 32-thread CPU:
 
-| | CPU | OpenCL, single |
-| --- | --- | --- |
-| the stream, once the pass 0 is over | 1.94 M samples/s | 2.44 M samples/s |
-| 15 frames, from the start | 110 s | 101 s |
-| the whole stack (646 fields) | - | **548 s** |
+| | CPU |
+| --- | --- |
+| the stream, once the pass 0 is over | 1.94 M samples/s |
+| 15 frames, from the start | 110 s |
 
-The reference decodes the same stack in 880 s (645 fields). The picture is the
+The picture is the
 previous port's to 78-80 dB of PSNR (a median over the fields), so the changes
-above changed what it computes by rounding only; the GPU's is the host's to
-105 dB. Against the reference it is 41.8 dB over the first ninety fields, and
+above changed what it computes by rounding only. Against the reference it is 41.8 dB over the first ninety fields, and
 35.5-36.7 dB from there on: that drop is in the previous port's output too,
 field for field, and starts where rev 8's own servos (the MTF level, the auto
 chroma) settle, so it is the two decoders that differ there, not the stacks.

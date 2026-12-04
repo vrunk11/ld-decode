@@ -126,15 +126,14 @@ def test_the_stacking_options_take_underscores_and_dashes_alike():
     with dashes is accepted as well."""
     for spelling in (
         ("--tbc_mode", "read", "--stack_weight", "fixed", "--rf_out", "a.s16",
-         "--device_precision", "double", "--no_crystal_lines", "--no_chroma_leak",
+         "--no_crystal_lines", "--no_chroma_leak",
          "--no_audio_carrier_cancel"),
         ("--tbc-mode", "read", "--stack-weight", "fixed", "--rf-out", "a.s16",
-         "--device-precision", "double", "--no-crystal-lines", "--no-chroma-leak",
+         "--no-crystal-lines", "--no-chroma-leak",
          "--no-audio-carrier-cancel"),
     ):
         args = _parse("capture.rf", "out", *spelling)
-        assert (args.tbc_mode, args.stack_weight, args.rf_out, args.device_precision) == (
-            "read", "fixed", "a.s16", "double")
+        assert (args.tbc_mode, args.stack_weight, args.rf_out) == ("read", "fixed", "a.s16")
         assert args.no_crystal_lines and args.no_chroma_leak and args.no_audio_carrier_cancel
 
 
@@ -177,8 +176,6 @@ def _args(**kwargs):
         no_crystal_lines=False,
         no_chroma_leak=False,
         rf_out=None,
-        device="cpu",
-        device_precision="single",
     )
     base.update(kwargs)
     return types.SimpleNamespace(**base)
@@ -372,11 +369,6 @@ def test_a_capture_without_a_sidecar_is_taken_at_40_mhz(monkeypatch):
     monkeypatch.setattr(fileio.os.path, "isfile", lambda path: False)
     assert fileio.capture_sample_rate("capture.s16") == 40.0e6
     assert fileio.capture_sample_rate("capture.s16", 28.636) == pytest.approx(28.636e6)
-
-
-def test_the_device_defaults_to_the_cpu_and_the_gpu_to_single_precision():
-    args = _parse("capture.rf", "out")
-    assert (args.device, args.device_precision) == ("cpu", "single")
 
 
 def test_the_domesday_duplicator_sidecar_gives_the_rate_in_hertz():
