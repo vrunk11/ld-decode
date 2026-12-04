@@ -119,6 +119,46 @@ def test_a_level_dependent_line_is_estimated_and_removed():
     assert np.sqrt(np.mean(np.abs(resid) ** 2)) < 0.1 * np.sqrt(np.mean(np.abs(line[FIT]) ** 2))
 
 
+def test_a_coupling_that_bends_with_the_level_is_removed():
+    """On some discs (the Domesday cuts) the coupling is not a straight
+    line in the video level: a straight line fitted through it is wrong at
+    the levels it sees least, blanking among them.  The fit follows the
+    curve."""
+    rng = np.random.default_rng(7)
+    t = _lattice()
+    p = np.exp(1j * _fm_phase(rng, t))
+    level = _level(rng, t)
+    c0, c1, c2 = 1000 * np.exp(0.7j), 1500 * np.exp(-1.9j), 9000 * np.exp(0.4j)
+    line = (c0 + c1 * level + c2 * level ** 2) * p
+    noise = rng.normal(0, 1000, M) + 1j * rng.normal(0, 1000, M)
+
+    est, gain = coherent_line_estimate(line + noise, p, level, FIT, FSD)
+
+    assert gain > 0.95
+    rms = lambda x: np.sqrt(np.mean(np.abs(x[FIT]) ** 2))
+    # What a straight line in the level leaves of the same line, for scale.
+    x = np.stack([np.ones(M), level], axis=1)[FIT]
+    straight = np.linalg.lstsq(x, (line * np.conj(p))[FIT], rcond=None)[0]
+    straight_resid = line[FIT] - (x @ straight) * p[FIT]
+    assert np.sqrt(np.mean(np.abs(straight_resid) ** 2)) > 0.1 * rms(line)
+    assert rms(line - est) < 0.05 * rms(line)
+
+
+def test_a_level_that_does_not_move_fits_a_constant_line():
+    """With the video level flat the curve's terms cannot be told from the
+    constant: the line's constant amplitude is still taken out."""
+    rng = np.random.default_rng(8)
+    t = _lattice()
+    p = np.exp(1j * _fm_phase(rng, t))
+    line = 4000 * np.exp(0.7j) * p
+    noise = rng.normal(0, 300, M) + 1j * rng.normal(0, 300, M)
+
+    est, gain = coherent_line_estimate(line + noise, p, np.full(M, 0.3), FIT, FSD)
+
+    assert gain > 0.95
+    assert np.sqrt(np.mean(np.abs((line - est)[FIT]) ** 2)) < 0.05 * 4000
+
+
 def test_without_a_line_the_estimate_backs_off():
     """Noise alone projects onto the regressors; the control fits see the
     same projection, so the gain falls and little is subtracted."""
