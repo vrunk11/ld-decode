@@ -190,6 +190,34 @@ XTAL_TOP_HZ = 14.5e6
 V4300D_MASTER_MULTIPLE = 96
 V4300D_SATELLITE_MULTIPLES = (94, 95, 97, 98)
 XTAL_SATELLITE_KEEP = 3.0
+
+#: The crystal's multiples sit at frequencies known to the hertz once the
+#: crystal is found, so the evidence for each can be gathered over as many
+#: stretches of the capture as it holds, up to XTAL_EVIDENCE_SEGMENTS, and
+#: the more there are, the closer to its floor a line can stand and still be
+#: told from the noise.  A multiple is kept from the power over its floor
+#: that noise alone reaches at one candidate in about 1600 (some 160
+#: multiples are looked at per capture), over the stretches summed: from the
+#: noise's own statistics (Hann window, the floor a median over
+#: `XTAL_FLOOR_HZ`, the peak sought over `_XTAL_PEAK_HALFWIDTH` bins), for
+#: the largest count in XTAL_EVIDENCE_KEEP the capture reaches.  Never above
+#: XTAL_KEEP (the satellites never above XTAL_SATELLITE_KEEP), and below it
+#: not where a still picture's comb could put the line.  A weak line kept
+#: costs little: its amplitude is settled and scaled by how sure it is
+#: (`XTAL_WINDOWS`).  The other lines, at frequencies not known beforehand,
+#: are still sought over XTAL_SEGMENTS stretches.
+XTAL_EVIDENCE_SEGMENTS = 32
+XTAL_EVIDENCE_KEEP = ((1, 14.1), (2, 7.1), (4, 4.6), (8, 3.0), (16, 2.3), (32, 1.9))
+
+
+def _evidence_keep(count: int) -> float:
+    """The power over the floor a multiple is kept from, with `count`
+    independent stretches summed (see `XTAL_EVIDENCE_KEEP`)."""
+    keep = XTAL_EVIDENCE_KEEP[0][1]
+    for k, value in XTAL_EVIDENCE_KEEP:
+        if count >= k:
+            keep = value
+    return keep
 XTAL_LOW_HZ = 0.3e6
 
 #: Where the disc's own signal makes steady lines, left out of the other
@@ -656,9 +684,10 @@ def cancel_crosstalk(
       keep_band, flat), and its instantaneous frequency is taken down around each
       carrier, so the picture elsewhere does not enter the fit;
     - the line locked to the carrier is fitted with an amplitude that
-      follows the video level (``blank_hz`` is its zero) and backs off when
-      it is too weak to tell from what else is there
-      (dsp.coherent_line_estimate);
+      follows the video level along a curve (a quadratic: on some discs
+      the coupling bends with the level, and a straight line through it
+      is wrong at blanking) and backs off when it is too weak to tell from
+      what else is there (dsp.coherent_line_estimate);
     - the phase the lines integrate to is taken off that view of the RF,
       and the change is taken back to the RF through the filter's inverse,
       kept above ``keep_band`` (the audio carriers and the EFM below are
@@ -981,6 +1010,49 @@ def _peak(p: np.ndarray, b: int, w: int) -> tuple[int, float]:
     return k, _parabolic_offset(p, k)
 
 
+#: How each line's amplitude is settled before it is subtracted.  Over one
+#: `XTAL_BLOCK` a weak line's measured phasor is mostly the noise around
+#: it: subtracted as it is, it takes out less line than it puts in noise.
+#: A clock is steady, so its phasor is averaged over neighbouring blocks of
+#: the super-block, over as many as `XTAL_WINDOWS` allows: the window that
+#: predicts each block best from the others (leave-one-out) is taken, so a
+#: line that moves keeps a short one.  What is left of the noise in that
+#: average (the blocks' scatter, half the mean squared step from one block
+#: to the next, over the window's length) then scales it down, a Wiener
+#: gain: a sure line is taken out whole, a doubtful one in part.
+XTAL_WINDOWS = (2, 4, 8, 16, 32, 64)
+
+
+def _settle_line(a: np.ndarray) -> np.ndarray:
+    """One line's block phasors over a super-block, settled (see
+    `XTAL_WINDOWS`)."""
+    a = np.asarray(a, dtype=np.complex128)
+    nb = a.shape[0]
+    if nb < 2:
+        return a.copy()
+    csum = np.concatenate(([0.0 + 0.0j], np.cumsum(a)))
+    idx = np.arange(nb)
+    best = None
+    for w in XTAL_WINDOWS:
+        if w > nb:
+            break
+        lo = np.clip(idx - w // 2, 0, nb - w)
+        hi = lo + w
+        total = csum[hi] - csum[lo]
+        others = (total - a) / (w - 1)
+        err = float(np.mean(np.abs(a - others) ** 2))
+        if best is None or err < best[0]:
+            best = (err, w, total / w)
+    _, w, mean = best
+    # The noise of one block: half the mean squared step between
+    # neighbours (a line's drift adds to it, so the gain errs low).
+    noise = 0.5 * float(np.mean(np.abs(np.diff(a)) ** 2))
+    power = np.abs(mean) ** 2
+    with np.errstate(divide="ignore", invalid="ignore"):
+        gain = np.where(power > 0.0, np.maximum(0.0, 1.0 - (noise / w) / power), 0.0)
+    return gain * mean
+
+
 class _CrystalBlock:
     """The lines over one super-block of the capture.
 
@@ -1121,6 +1193,29 @@ class CrystalLines:
         floor = _floor_lookup(floor_sum, power.shape[0], _FLOOR_STEP)
         top = min(XTAL_TOP_HZ, 0.49 * fs)
 
+        # The evidence for the multiples: as many stretches as the capture
+        # holds without overlap, up to XTAL_EVIDENCE_SEGMENTS (at least the
+        # detection's own), summed.
+        count = max(1, min(XTAL_EVIDENCE_SEGMENTS, (total - start) // n))
+        if count > segments:
+            ev_room = max(0, total - start - n)
+            ev_power = np.zeros_like(power)
+            for seg in range(count):
+                at = start + ev_room * seg // (count - 1)
+                raw = np.asarray(read_fn(at, n), dtype=np.float64)
+                if raw.shape[0] < n:
+                    raw = np.concatenate((raw, np.zeros(n - raw.shape[0], dtype=np.float64)))
+                spec = scipy.fft.rfft((raw - raw.mean()) * win)
+                ev_power += (spec.real**2 + spec.imag**2)[: n // 2]
+                del raw, spec
+            ev_floor = _floor_lookup(
+                _spectrum_floor(ev_power, h, _FLOOR_STEP), ev_power.shape[0], _FLOOR_STEP
+            )
+        else:
+            ev_power, ev_floor = power, floor
+        keep_at = min(XTAL_KEEP, _evidence_keep(count))
+        satellite_at = min(XTAL_SATELLITE_KEEP, keep_at)
+
         # The EFM crystal and its multiples.
         f0 = EFM_XTAL_HZ / XTAL_DIV
         ks: list[int] = []
@@ -1132,22 +1227,27 @@ class CrystalLines:
             if power[k] >= floor[k] * XTAL_FIND:
                 f0 = (k + off) * bin_hz / XTAL_DIV
                 for m in range(1, int(top / f0) + 1):
-                    kk, _ = _peak(power, int(round(m * f0 / bin_hz)), _XTAL_PEAK_HALFWIDTH)
+                    kk, off = _peak(ev_power, int(round(m * f0 / bin_hz)), _XTAL_PEAK_HALFWIDTH)
                     with np.errstate(divide="ignore", invalid="ignore"):
-                        ratio = power[kk] / floor[kk]
-                    if ratio >= XTAL_KEEP:
-                        ks.append(m)
-                        if ratio > best[0]:
-                            best = (float(ratio), m)
+                        ratio = ev_power[kk] / ev_floor[kk]
+                    if not ratio >= keep_at:
+                        continue
+                    if ratio < XTAL_KEEP and _is_comb(
+                        ev_power, ev_floor, bin_hz, (kk + off) * bin_hz, line_hz
+                    ):
+                        continue
+                    ks.append(m)
+                    if ratio > best[0]:
+                        best = (float(ratio), m)
                 if V4300D_MASTER_MULTIPLE in ks:
                     for m in V4300D_SATELLITE_MULTIPLES:
                         if m in ks or m * f0 >= top:
                             continue
-                        kk, off = _peak(power, int(round(m * f0 / bin_hz)), _XTAL_PEAK_HALFWIDTH)
+                        kk, off = _peak(ev_power, int(round(m * f0 / bin_hz)), _XTAL_PEAK_HALFWIDTH)
                         with np.errstate(divide="ignore", invalid="ignore"):
-                            ratio = power[kk] / floor[kk]
-                        if ratio >= XTAL_SATELLITE_KEEP and not _is_comb(
-                            power, floor, bin_hz, (kk + off) * bin_hz, line_hz
+                            ratio = ev_power[kk] / ev_floor[kk]
+                        if ratio >= satellite_at and not _is_comb(
+                            ev_power, ev_floor, bin_hz, (kk + off) * bin_hz, line_hz
                         ):
                             ks.append(m)
                     ks.sort()
@@ -1291,7 +1391,7 @@ class CrystalLines:
             df = adv / (nb - 1) / (TAU * block / self.fs)
             f0 = self.f0 * (1.0 + df / fr)
         freqs = [m * f0 for m in self.ks] + list(self.others)
-        amps = list(np.array(a, dtype=np.complex128) for a in self._ats(raw, freqs))
+        amps = [_settle_line(a) for a in self._ats(raw, freqs)]
         return _CrystalBlock(f0, amps)
 
     def _block(self, k: int) -> _CrystalBlock:

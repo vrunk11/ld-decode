@@ -694,16 +694,17 @@ def test_the_line_phasor_kernel_matches_the_matrix_products(small_xtal):
 
 
 #: Amplitudes that put each multiple near 6 x the floor at 40 MHz (past the
-#: satellites' threshold, short of the ordinary one): a multiple off a bin
-#: of the detection FFT loses up to 1.4 dB to its window, so each has its own.
+#: threshold four stretches of evidence allow, short of the one two allow): a
+#: multiple off a bin of the detection FFT loses up to 1.4 dB to its window,
+#: so each has its own.
 _WEAK_AMPLITUDES = {93: 1.86e-4, 94: 2.6e-4, 95: 1.92e-4, 97: 2.36e-4, 98: 2.94e-4}
 
 
-def _crystal_capture(rng, strong, weak):
+def _crystal_capture(rng, strong, weak, n=1 << 18, scale=1.0):
     """The EFM crystal with its multiples ``strong`` well over the floor and
-    ``weak`` about 6 times over it."""
+    ``weak`` about 6 times over it (``scale`` their amplitude); by default
+    four detection stretches long."""
     fs = 40e6
-    n = 1 << 18
     bin_hz = fs / stack_corrections.XTAL_FFT
     crystal_hz = round(16.9344e6 / bin_hz) * bin_hz
     f0 = crystal_hz / stack_corrections.XTAL_DIV
@@ -712,33 +713,120 @@ def _crystal_capture(rng, strong, weak):
     for m in strong:
         capture += 0.2 * np.cos(TAU * m * f0 * t)
     for m in weak:
-        capture += _WEAK_AMPLITUDES[m] * np.cos(TAU * m * f0 * t)
-    return _reader(capture), fs
+        capture += scale * _WEAK_AMPLITUDES[m] * np.cos(TAU * m * f0 * t)
+    return _reader(capture), fs, n
 
 
-def test_the_v4300d_clocks_satellites_are_kept_with_it(small_xtal, monkeypatch):
-    """The LD-V4300D's master clock is the crystal's 96th multiple; its
-    satellites, 88.2 and 176.4 kHz either side, stand only a few times over
-    the floor and are kept where the master clock is found."""
+def test_weak_multiples_are_kept_on_the_evidence(small_xtal, monkeypatch):
+    """A multiple's frequency is known once the crystal is: summed over the
+    stretches the capture holds, a line a few times over its floor stands
+    out of the noise, and is kept, with the V4300D's master clock or
+    without it."""
     monkeypatch.setattr(stack_corrections, "XTAL_TOP_HZ", 14.5e6)
-    read_fn, fs = _crystal_capture(np.random.default_rng(209), [96], [93, 94, 95, 97, 98])
+    for strong in ([96], [72]):
+        read_fn, fs, _ = _crystal_capture(np.random.default_rng(209), strong, [93, 94, 95, 97, 98])
+        lines = stack_corrections.CrystalLines.detect(
+            read_fn, fs, ntsc=True, line_hz=stack_corrections.NTSC_LINE_HZ
+        )
+        assert [93, 94, 95, 97, 98] == [m for m in lines.ks if m in (93, 94, 95, 97, 98)]
+
+
+def test_more_evidence_finds_weaker_lines(small_xtal, monkeypatch):
+    """Lines two to four times over their floor are within what noise
+    reaches over four stretches, and left; over thirty-two they stand out
+    of it, and are kept."""
+    monkeypatch.setattr(stack_corrections, "XTAL_TOP_HZ", 14.5e6)
+    weak = [93, 94, 95, 97, 98]
+    found = {}
+    for stretches in (4, 32):
+        read_fn, fs, _ = _crystal_capture(
+            np.random.default_rng(210), [72], weak,
+            n=stretches * stack_corrections.XTAL_FFT, scale=0.5)
+        lines = stack_corrections.CrystalLines.detect(
+            read_fn, fs, ntsc=True, line_hz=stack_corrections.NTSC_LINE_HZ
+        )
+        found[stretches] = [m for m in lines.ks if m in weak]
+    assert found[4] == []
+    assert found[32] == weak
+
+
+def test_noise_alone_makes_no_multiple(small_xtal, monkeypatch):
+    """Where the crystal has no multiple but its strong one, the noise at
+    the others' frequencies is not taken for lines."""
+    monkeypatch.setattr(stack_corrections, "XTAL_TOP_HZ", 14.5e6)
+    read_fn, fs, _ = _crystal_capture(np.random.default_rng(211), [72], [])
     lines = stack_corrections.CrystalLines.detect(
         read_fn, fs, ntsc=True, line_hz=stack_corrections.NTSC_LINE_HZ
     )
-    near = [m for m in lines.ks if 90 <= m <= 100]
-    assert near == [94, 95, 96, 97, 98]
+    assert list(lines.ks) == [72]
 
 
-def test_without_the_master_clock_weak_multiples_are_left(small_xtal, monkeypatch):
-    """The relaxed threshold is the V4300D's alone: without its master
-    clock, multiples a few times over the floor are not lines."""
-    monkeypatch.setattr(stack_corrections, "XTAL_TOP_HZ", 14.5e6)
-    # The same noise and the same weak multiples as with the master clock.
-    read_fn, fs = _crystal_capture(np.random.default_rng(209), [72], [93, 94, 95, 97, 98])
-    lines = stack_corrections.CrystalLines.detect(
-        read_fn, fs, ntsc=True, line_hz=stack_corrections.NTSC_LINE_HZ
-    )
-    assert not [m for m in lines.ks if 90 <= m <= 100]
+def test_the_threshold_falls_with_the_evidence():
+    """The more independent stretches summed, the closer to its floor a
+    line may stand; never above the ordinary threshold."""
+    keeps = [stack_corrections._evidence_keep(k) for k in (1, 2, 4, 8, 16, 32, 64)]
+    assert keeps == sorted(keeps, reverse=True)
+    assert keeps[-1] < 2.0 < stack_corrections.XTAL_KEEP
+
+
+# --- the settling of a line's amplitude ----------------------------------
+
+
+def _block_phasors(rng, line, noise, nb=64):
+    """A line's measured phasor on each of nb blocks: `line` (one value or
+    one per block) plus complex white noise of rms `noise`."""
+    return line + noise * (rng.normal(size=nb) + 1j * rng.normal(size=nb)) / math.sqrt(2.0)
+
+
+def test_a_steady_weak_line_is_averaged_over_the_blocks():
+    """A clock line under its block's noise: measured on one block it is
+    mostly noise, and subtracting that puts more noise in than line out.
+    Averaged over the blocks it is known far better."""
+    rng = np.random.default_rng(31)
+    line = 0.5 * np.exp(0.8j)
+    a = _block_phasors(rng, line, 1.0)
+
+    settled = stack_corrections._settle_line(a)
+
+    raw_err = np.mean(np.abs(a - line) ** 2)
+    settled_err = np.mean(np.abs(settled - line) ** 2)
+    assert raw_err > 0.8
+    assert settled_err < 0.05 * raw_err
+
+
+def test_noise_alone_is_scaled_down_to_almost_nothing():
+    """Where there is no line the settled phasor backs off: what is
+    subtracted is far below the noise one block measures."""
+    rng = np.random.default_rng(32)
+    a = _block_phasors(rng, 0.0, 1.0)
+
+    settled = stack_corrections._settle_line(a)
+
+    assert np.sqrt(np.mean(np.abs(settled) ** 2)) < 0.1
+
+
+def test_a_strong_line_is_taken_out_whole():
+    """A line far above its noise keeps its full amplitude (gain ~1)."""
+    rng = np.random.default_rng(33)
+    line = 20.0 * np.exp(-1.1j)
+    a = _block_phasors(rng, line, 1.0)
+
+    settled = stack_corrections._settle_line(a)
+
+    np.testing.assert_allclose(np.abs(settled), 20.0, rtol=0.02)
+
+
+def test_a_line_that_moves_keeps_a_short_window():
+    """A line whose phase turns from block to block is followed: a long
+    average would smear it to nothing."""
+    rng = np.random.default_rng(34)
+    nb = 64
+    line = 5.0 * np.exp(1j * 0.4 * np.arange(nb))
+    a = _block_phasors(rng, line, 0.3, nb)
+
+    settled = stack_corrections._settle_line(a)
+
+    assert np.mean(np.abs(settled - line) ** 2) < 0.1 * np.mean(np.abs(line) ** 2)
 
 
 # --- the check of the lines found ----------------------------------------
