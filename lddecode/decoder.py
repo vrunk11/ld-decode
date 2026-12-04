@@ -258,6 +258,49 @@ def measure_staircase_linearity(field, lines=None):
     return None
 
 
+#: The programme status code's analogue audio modes (its X4 digit), as
+#: IEC 60856/60857 Amendment 2 defines them (the earlier edition read some
+#: of these bits otherwise: the digit is logged as well).
+PROGRAMME_AUDIO_MODES = {
+    0x0: "stereo",
+    0x1: "mono",
+    0x2: "subcarriers off",
+    0x3: "bilingual",
+    0x8: "mono dump",
+}
+
+
+def programme_status(word):
+    """A VBI word read as the programme status code, or None when it is not
+    one (IEC 60856 / 60857 Appendix C: ``8 DC|BA X3 X4 X5``, on line 16 or
+    329).
+
+    Returns ``(cx, x3, x4, x5)``: whether the disc's analogue audio is CX
+    encoded (``DC``: on; ``BA``: off), and the three digits after it. X4
+    gives the analogue audio channels (``PROGRAMME_AUDIO_MODES``). X5 is a
+    Hamming check on X4 by the standard, but discs differ on it (two discs
+    with X4 = 2 carry 6 and 7), so it is not checked.
+    """
+    if word is None:
+        return None
+    word = int(word)
+    head = word >> 12
+    if head not in (0x8DC, 0x8BA):
+        return None
+    return head == 0x8DC, (word >> 8) & 0xF, (word >> 4) & 0xF, word & 0xF
+
+
+def describe_programme_status(word):
+    """A programme status code in words, for the log: the word, CX on or
+    off, and the analogue audio mode (``PROGRAMME_AUDIO_MODES``)."""
+    status = programme_status(word)
+    if status is None:
+        return None
+    cx, _, x4, _ = status
+    audio = PROGRAMME_AUDIO_MODES.get(x4, f"mode {x4:X} (future use)")
+    return f"{int(word):06X}: CX {'on' if cx else 'off'}, analogue audio {audio}"
+
+
 def vbi_line_codes(linecode):
     """The per-field vbiData list: one code per VBI line (16, 17, 18).
 
@@ -580,6 +623,10 @@ class LDdecode:
         self.leadOut = False
         self._leadout_run = 0
         self._leadout_hit = False
+        #: The disc's programme status code (programme_status), once read in
+        #: two frames running, and the word read in the last frame.
+        self.programmeStatus = None
+        self._status_seen = None
         self.isCLV = False
         self.frameNumber = None
 
@@ -4341,6 +4388,18 @@ class LDdecode:
                 f"Took {timeused:.2f} seconds to decode {frames} frames ({fps:.2f} FPS post-setup)"
             )
 
+    def _note_programme_status(self, linecodes):
+        """The frame's programme status code (CX on or off, the analogue
+        audio channels), logged when it changes: a word is taken once two
+        frames running carry it, so one misread is not logged."""
+        word = next((int(c) for c in linecodes if programme_status(c) is not None), None)
+        if word is None:
+            return
+        if word == self._status_seen and word != self.programmeStatus:
+            self.programmeStatus = word
+            logs.logger.info("VBI programme status %s", describe_programme_status(word))
+        self._status_seen = word
+
     def decodeFrameNumber(self, f1, f2):
         """ decode frame #/information from Philips code data on both fields """
 
@@ -4369,6 +4428,8 @@ class LDdecode:
         if not self._leadout_hit:
             self._leadout_run = 0
         self._leadout_hit = False
+
+        self._note_programme_status(f1.linecode + f2.linecode)
 
         for linecode in f1.linecode + f2.linecode:
             if linecode is None:
