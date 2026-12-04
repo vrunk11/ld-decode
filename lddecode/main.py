@@ -1156,6 +1156,12 @@ def main(args=None):
               "lines take the LD-V4300D's clock and its satellites out of the RF "
               "by default; it is left to them (--no_crystal_lines keeps it)",
               file=sys.stderr)
+    if len(inputs) > 1:
+        # Nothing checks it: two masters of a title carry the same pictures
+        # but not the same FM, and their RF averaged doubles the edges.
+        print("WARNING: stacking: every capture must be a read of the same "
+              "glass master; captures of different masters stack after the "
+              "decode, not here", file=sys.stderr)
     if args.disc_lines and tbc_mode != "read":
         # The disc's lines are narrow only on the disc's timeline, which the
         # resample path never reads the RF on.
