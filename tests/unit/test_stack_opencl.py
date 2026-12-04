@@ -97,6 +97,9 @@ def test_double_precision_and_the_fixed_weights_reach_the_device(monkeypatch):
     try:
         assert _Backend.instances[-1].kwargs["adaptive"] is False
         assert _Backend.instances[-1].kwargs["double"] is True
+        # The fixed mode's weights, each noise weight times its carrier
+        # amplitude (stack.fixed_weights).
+        assert _Backend.instances[-1].weight == source.fixed_weight
     finally:
         source.close()
 

@@ -75,6 +75,8 @@ __all__ = [
     "video_band_lut",
     "noise_floor",
     "flat_noise",
+    "flat_levels",
+    "fixed_weights",
 ]
 
 _logger = logging.getLogger(__name__)
@@ -1697,7 +1699,17 @@ def flat_noise(
 ) -> list[float | None]:
     """Each input's noise in the video band, where the picture adds nothing
     to it: a variance in the band's own units, or None for an input with
-    fewer than ``NOISE_MIN_WINDOWS`` windows.
+    fewer than ``NOISE_MIN_WINDOWS`` windows (flat_levels' noises)."""
+    return [None if level is None else level[0] for level in flat_levels(reads, lag)]
+
+
+def flat_levels(
+    reads: Sequence[tuple[np.ndarray, np.ndarray] | None], lag: int
+) -> list[tuple[float, float] | None]:
+    """Each input's noise and carrier power in the video band, where the
+    picture adds nothing to the noise: ``(noise, carrier)``, both in the
+    band's own units (variances), or None for an input with fewer than
+    ``NOISE_MIN_WINDOWS`` windows.
 
     ``reads`` holds each input's analytic video band and coverage, all read
     on the same span of the common timeline (None where an input is not
@@ -1710,10 +1722,14 @@ def flat_noise(
     an input's windows are picked on another input's signal (the next one
     measured), so no input is measured where its own noise happens to be
     low.  The mean over the windows: the carrier-by-noise terms, as large
-    as the noise in one window, average out.
+    as the noise in one window, average out.  The carrier power is the mean
+    of the windows' (carrier_measure) on the same windows: with the noise,
+    in the input's own units, it gives the input's gain against the others
+    (see fixed_weights).
     """
     w = CARRIER_WIN
     noise: dict[int, np.ndarray] = {}
+    power: dict[int, np.ndarray] = {}
     spread: dict[int, np.ndarray] = {}
     live: dict[int, np.ndarray] = {}
     for i, read in enumerate(reads):
@@ -1729,6 +1745,7 @@ def flat_noise(
         e = (np.abs(x) ** 2).reshape(windows, w).sum(axis=1)
         carrier, _ = carrier_measure(rl, e, w, QN_CARRIER)
         noise[i] = e / w - carrier
+        power[i] = np.asarray(carrier, dtype=np.float64)
         step = np.angle(x * np.conj(band[lag - 1 : lag - 1 + m]))
         spread[i] = step.reshape(windows, 4, w // 4).mean(axis=2).std(axis=1)
         live[i] = (
@@ -1737,15 +1754,40 @@ def flat_noise(
             & (e > 0.0)
         )
     measured = [i for i in noise if int(live[i].sum()) >= NOISE_MIN_WINDOWS]
-    out: list[float | None] = [None] * len(reads)
+    out: list[tuple[float, float] | None] = [None] * len(reads)
     for k, i in enumerate(measured):
         picker = measured[(k + 1) % len(measured)]
         both = live[i] & live[picker]
         if int(both.sum()) < NOISE_MIN_WINDOWS:
             continue
         flat = both & (spread[picker] <= np.quantile(spread[picker][both], NOISE_FLAT))
-        out[i] = float(np.mean(noise[i][flat]))
+        out[i] = (float(np.mean(noise[i][flat])), float(np.mean(power[i][flat])))
     return out
+
+
+def fixed_weights(
+    weight: Sequence[float], carriers: Sequence[float | None]
+) -> list[float]:
+    """The "fixed" mode's weight of each input: its 1/sigma^2 weight times
+    its carrier amplitude against the primary's (``carriers``: carrier
+    powers in each input's own units, flat_levels).
+
+    The noise weight is in each input's own units, so it falls with the
+    square of the input's gain, while the input's samples grow with it: a
+    weight of 1/sigma^2 alone gave a capture read twice as loud half the
+    share it should have.  The adaptive mode multiplies the noise weight
+    by the carrier amplitude sample by sample, so it does not depend on an
+    input's gain; this is the same weight, the amplitude taken once.  An
+    input without a carrier measure (or the primary without one: every
+    input) keeps its noise weight.
+    """
+    ref = carriers[0] if carriers else None
+    if ref is None or not ref > 0.0:
+        return [float(x) for x in weight]
+    return [
+        float(x) * math.sqrt(float(c) / float(ref)) if c is not None and c > 0.0 else float(x)
+        for x, c in zip(weight, carriers)
+    ]
 
 
 def noise_weights(
@@ -2197,14 +2239,30 @@ class StackedSource:
             if self.cancel_xtal:
                 self._crystal[index] = self._detect_crystal(index, first)
             floors.append(noise_floor(self._readers[index], first, self.fs))
-        in_band = self._band_noises(int(firsts[0]))
+        levels = self._band_levels(int(firsts[0]))
+        in_band = [None if level is None else level[0] for level in levels]
+        carriers = [None if level is None else level[1] for level in levels]
         self.weight: list[float] = noise_weights(floors, in_band)
+        #: The "fixed" mode's weights: the noise weights times each input's
+        #: carrier amplitude against the primary's (fixed_weights).
+        self.fixed_weight: list[float] = fixed_weights(self.weight, carriers)
+        # Each input's share of the stack: its weight times its carrier
+        # power (the adaptive weight times its amplitude), that is its
+        # carrier-to-noise ratio, against the others'.  The weight alone is
+        # in the input's own units and says nothing of its quality.
+        snr = [self.fixed_weight[i] * math.sqrt(c) if c is not None and c > 0.0 else None
+               for i, c in enumerate(carriers)]
+        known = sum(x for x in snr if x is not None)
         for index, inp in enumerate(self.inputs):
+            share = "n/a" if snr[index] is None or not known > 0.0 else (
+                f"{100.0 * snr[index] / known:.1f} %")
             _logger.info(
-                "stack: %s noise floor %.4e, in the video band %s (weight %.4e)",
+                "stack: %s noise floor %.4e, in the video band %s, carrier %s"
+                " (weight %.4e, share of the stack %s)",
                 inp.path, floors[index],
                 "n/a" if in_band[index] is None else f"{in_band[index]:.4e}",
-                self.weight[index])
+                "n/a" if carriers[index] is None else f"{carriers[index]:.4e}",
+                self.weight[index], share)
         self.afloor = [AMP_FLOOR * (gain / w) ** 0.5 for w in self.weight]
 
         if self.cancel_xtalk:
@@ -2229,8 +2287,9 @@ class StackedSource:
             self._gpu = self._open_device()
         self._cache = _ChunkCache(self._compute_chunk)
 
-    def _band_noises(self, s0: int) -> list[float | None]:
-        """Each input's noise in the video band (flat_noise), on the
+    def _band_levels(self, s0: int) -> list[tuple[float, float] | None]:
+        """Each input's noise and carrier power in the video band
+        (flat_levels), on the
         ``NOISE_SPAN`` samples of the stream from ``s0`` (the primary's
         first located line: before it, the primary alone), every input read
         on the common timeline as a chunk reads it (its clock lines
@@ -2249,7 +2308,13 @@ class StackedSource:
                 self._clean_crystal(i, span)
             _, band, covered = _read_input(span, self._sinc, self._hi_parts)
             reads.append((band, covered))
-        return flat_noise(reads, self.lag)
+        return flat_levels(reads, self.lag)
+
+    def _combine_weights(self) -> list[float]:
+        """The weights the combination takes: the noise weights, which the
+        adaptive mode multiplies by each input's carrier amplitude sample by
+        sample, or the fixed mode's (fixed_weights)."""
+        return self.fixed_weight if self.stack_weight == "fixed" else self.weight
 
     def _open_device(self) -> object:
         """The OpenCL backend, with the tables, the weights and the constants."""
@@ -2267,7 +2332,7 @@ class StackedSource:
         return factory(
             self._sinc,
             self._hi,
-            self.weight,
+            self._combine_weights(),
             self.afloor,
             constants,
             lag=self.lag,
@@ -2443,7 +2508,7 @@ class StackedSource:
             full, band, covered = _read_input(span, self._sinc, self._hi_parts)
             reads.append((full, band, covered))
         out, _, combined = _combine(
-            reads, self.weight, self.afloor, self.stack_weight, self.lag, margin
+            reads, self._combine_weights(), self.afloor, self.stack_weight, self.lag, margin
         )
         return self._finish_chunk(s0, out, combined)
 

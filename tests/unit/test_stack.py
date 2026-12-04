@@ -1345,3 +1345,63 @@ def test_the_cleaned_sources_producers_are_bounded():
             assert source.workers == kept
         finally:
             source.close()
+
+
+# --------------------------------------------------------------------------
+# The weights against each capture's gain
+# --------------------------------------------------------------------------
+
+
+def test_the_fixed_weight_is_the_noise_weight_times_the_carrier_amplitude():
+    """fixed_weights: each input's noise weight times its carrier amplitude
+    against the primary's; without a carrier measure, its noise weight;
+    without the primary's, every noise weight."""
+    w = stack.fixed_weights([1.0, 0.16, 0.5], [4.0, 25.0, None])
+    assert w == pytest.approx([1.0, 0.16 * 2.5, 0.5])
+    assert stack.fixed_weights([1.0, 0.16], [None, 25.0]) == pytest.approx([1.0, 0.16])
+
+
+@pytest.mark.dsp
+def test_the_band_levels_follow_a_captures_gain():
+    """flat_levels reads a capture read k times louder at k^2 the noise and
+    k^2 the carrier power, both in its own units (over 2^19 samples: the
+    noise is measured on a quarter of the windows, and the carrier-by-noise
+    terms average out over them)."""
+    rng = np.random.default_rng(47)
+    n = 1 << 19
+    lag = carrier_lag(FS)
+    clean = _fm_band(np.random.default_rng(9), n, 0.0)
+    noise = lambda: (rng.standard_normal(n) + 1j * rng.standard_normal(n)) * 20.0 / np.sqrt(2)
+    ones = np.ones(n, dtype=bool)
+    levels = stack.flat_levels([(clean + noise(), ones), (2.5 * (clean + noise()), ones)], lag)
+    assert levels[1][0] / levels[0][0] == pytest.approx(6.25, rel=0.1)
+    assert levels[1][1] / levels[0][1] == pytest.approx(6.25, rel=0.02)
+
+
+def _louder(capture: StackInput, gain: float) -> StackInput:
+    """The capture read ``gain`` times louder (its signal and its noise)."""
+
+    def read_fn(start: int, count: int) -> np.ndarray:
+        return gain * capture.read_fn(start, count)
+
+    return StackInput(path=capture.path + f"x{gain}", read_fn=read_fn, length=capture.length)
+
+
+def test_a_capture_read_louder_keeps_its_share_of_the_stack(monkeypatch):
+    """A capture read 2.5 times louder reads 6.25 times the noise in its own
+    units, so its noise weight falls by that; what it adds to the stack,
+    weight times samples, does not change in either mode: the adaptive
+    weight takes its amplitude sample by sample, the fixed one once."""
+    rng = np.random.default_rng(31)
+    primary = _capture(0.0, rng, 20.0)
+    other = _capture(0.37, rng, 20.0)
+    plain = _source(monkeypatch, [primary, other], [0.0, 0.37], stack_weight="fixed")
+    loud = _source(monkeypatch, [primary, _louder(other, 2.5)], [0.0, 0.37], stack_weight="fixed")
+    try:
+        assert loud.weight[1] / loud.weight[0] * 6.25 == pytest.approx(
+            plain.weight[1] / plain.weight[0], rel=0.05)
+        assert loud.fixed_weight[1] / loud.fixed_weight[0] * 2.5 == pytest.approx(
+            plain.fixed_weight[1] / plain.fixed_weight[0], rel=0.05)
+    finally:
+        plain.close()
+        loud.close()
