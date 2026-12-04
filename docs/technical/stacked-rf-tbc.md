@@ -139,6 +139,22 @@ so a capture that drops out stops contributing and the others carry the
 sample. The samples are normalised by the sum of the weights, so a stack
 never amplifies what it reads.
 
+**A capture's gain.** The noise is in each capture's own units: a capture
+read 2.5 times louder (another input range, another player's output) reads
+6.25 times the noise and gets 0.16 times the weight, while its samples are
+2.5 times larger. The weight alone says nothing of a capture's quality. The
+adaptive mode multiplies it by the carrier's amplitude, so what a capture
+adds to the stack is its carrier-to-noise ratio, whatever its gain: scaling
+one capture of a test stack by 2.5 moves the stack's phase by 2e-16 rad.
+The fixed mode took the noise weight alone, so it did depend on the gain
+(the same test: phase noise 0.0190 to 0.0197 rad); it now multiplies it by
+the capture's carrier amplitude against the primary's, measured on the same
+flat windows (`fixed_weights`). The log gives each capture's share of the
+stack, its carrier-to-noise ratio against the others': on the three 75 MHz
+captures, the short-cable one has the largest weight (1.19 times the
+others') but, read less loud, the smallest share (32.1 % against 34.0 and
+33.9 %).
+
 **Measured on real captures.** Three reads of the same disc at 75 MHz
 (copy_2_stack_small_1-3), read on the common timeline as the stack reads
 them, each against the primary per window of 1024 to 4096 samples:
@@ -239,8 +255,14 @@ through the readout model to a cutoff and a level). On that view, per chunk:
   provided the capture's coupling to it is steady (below);
 - the line locked to it is fitted on the demodulated video taken down
   around the carrier (the picture elsewhere stays out of the fit), its
-  amplitude following the video level, and backed off when the same model
-  fitted off frequency explains as much (dsp.coherent_line_estimate);
+  amplitude following the video level along a quadratic, and backed off
+  when the same model fitted off frequency explains as much
+  (dsp.coherent_line_estimate). On the Domesday cuts the coupling bends
+  with the level: a straight line through it, right on average, was wrong
+  at blanking and added noise there (+0.024 and +0.021 IRE on the blank
+  lines of ds1 and ds2 outer within the video band, 0-5.5 MHz, servos and
+  AGC held); with the quadratic it takes noise out (-0.000 and -0.007),
+  and the other cuts move by 0.0003 IRE at most;
 - the phase the lines integrate to is taken off the view, and the change
   goes back to the RF through the filter's inverse, above 3.0-3.6 MHz
   (NTSC; PAL its band split), so the decoder's compensation finds nothing
@@ -278,6 +300,26 @@ the level, then 270 ms per 2 Mi-sample chunk (three transforms of the chunk
 and the fits), on each of the cleaning's four processes, which keep ahead of
 the decoder.
 
+**What the disc says of its audio.** The programme status code (IEC 60856 /
+60857 Appendix C, `8 DC|BA X3 X4 X5` on line 16) says whether the disc's
+analogue audio is CX encoded and which analogue channels it carries. CX was
+adopted on LaserDisc as much for the picture as for the sound - to lessen
+the right audio carrier's interference with the video carrier's chroma
+sideband - so a disc's crosstalk may depend on it. The decoder logs the code
+once two frames running carry it (`decoder.programme_status`), in both
+modes: `VBI programme status 8BA41F: CX off, analogue audio mono`.
+
+On the test captures, the two discs whose code says their audio
+subcarriers are off (`domesday-ds2-community-north-inner`,
+`jason-testpattern`, X4 = 2) are the two where the presence check finds no
+carrier; every disc that declares mono, stereo or bilingual audio has its
+carriers. The X4 digit is read as Amendment 2 defines it, which that
+agreement bears out; the X5 check digit, a Hamming code on X4 by the
+standard, differs between discs with the same X4, and is not checked. The
+only CX disc among them, `dolby-surround` (NTSC, `8DC000`), carries more
+coupling than `ggv1069` (CX off): 2915 / 5283 Hz against 1383 / 2333 Hz.
+One pair of discs from different sources says nothing either way.
+
 ### The clock lines
 
 The player's EFM decoder crystal (16.9344 MHz) leaves its multiples of the
@@ -289,6 +331,24 @@ They are found in four stretches spread over the capture: a line must be at
 least 10 dB over the local floor in all of them, and a local maximum of its
 neighbours. The stretches run from the capture's first located line to its
 end, so the detection covers the part of the capture that carries a picture.
+
+The crystal's multiples are held to a threshold that falls with the
+evidence. Once the crystal is found, each multiple's frequency is known to
+the hertz, so its power is summed over as many stretches as the capture
+holds without overlap (up to 32), and a multiple is kept from what noise
+alone reaches at one candidate in about 1600 over that many stretches: 4.6
+times the floor over four, 3.0 over eight, 2.3 over sixteen, 1.9 over
+thirty-two (from the detection's own statistics on noise: Hann window,
+median floor, peak sought over three bins either side), never more than the
+10 dB above, and below it not where a still picture's comb could put the
+line. A weak line kept costs little, since its amplitude is settled and
+scaled by how sure it is (below). On the radius cuts (servos and AGC held,
+within the video band) it keeps 0 to 23 more lines per cut and lowers the
+blank lines' noise on eighteen of the nineteen, the last unchanged: by
+0.0002 to 0.0055 IRE, 0.031 on ggv1069-side1-ldv4300d-outer, for about a
+second more per decode. The other lines, whose frequency is not known
+beforehand, are still sought over the four stretches.
+
 The crystal's drift is followed with a Goertzel recurrence every 2^16
 samples, so the line stays where it is.
 
@@ -341,6 +401,21 @@ cut's 69 lines kept of 75 are nearly all on the crystal's grid.
 Measured: **+0.09 dB** at 75 MHz, 37.41 to 37.55 dB at 40 MHz where more
 lines fold into the band, neutral in a stack (the captures' lines, at
 unrelated phases, already average down).
+
+Each line's amplitude is measured on blocks of 2^16 samples (1.6 ms), and
+over one block a weak line is mostly the noise around it: subtracted as
+measured, it puts more noise in than it takes line out (on
+domesday-ds1-community-north-outer the 144th multiple, which passes the
+detection, stood at 0.54 times its block's noise). A clock is steady, so
+its phasor is averaged over the neighbouring blocks of the super-block,
+over as many as predict each block best from the others (2 to 64; on that
+cut the 144th then stands at 31 times the noise of its average), and
+scaled down by what is left of that noise (a Wiener gain): a sure line is
+taken out whole, a doubtful one in part. Measured within the video band
+(0-5.5 MHz PAL, 0-4.2 MHz NTSC, servos and AGC held), it lowers the blank
+lines' noise on all nineteen radius cuts, by 0.001 to 0.012 IRE, 0.053 on
+ggv1069-side1-ldv4300d-middle; on the ggv1011 cuts it nearly doubles what
+the clock lines take out (0.014-0.023 IRE without it, 0.026-0.034 with).
 
 The lines are measured over a super-block of 2^22 samples, in one pass: the
 phasors of all the lines are taken over all the blocks of the super-block at
@@ -683,8 +758,11 @@ RF as it is (`--no_audio_carrier_cancel --no_crystal_lines --no_chroma_leak`,
 `VITS_DECODE_FLAGS` in `cmake_modules/LdDecodeTests.cmake`), as the decoder
 ran when its known deviations were recorded; the cancellations are tested by
 their own unit tests. The ten PAL radius cuts are also decoded with the
-default cleaning and judged against their own list
-(`analysis/vits_known_deviations_cleaned.toml`): against the RF as it is,
+default cleaning, with the MTF servo held so the lane judges the cleaning
+and not the servo's steps, and judged against their own list
+(`analysis/vits_known_deviations_cleaned.toml`; see
+docs/technical/vits-conformance.md). Before the servo was held, against the
+RF as it is,
 seven read the same, two pass three of their recorded deviations
 (`domesday-ds2-community-north` inner and outer), and one has a 2T reading
 under its band (`industrial-lv-side1-inner`, field 2, 97.60 IRE against
@@ -755,6 +833,12 @@ Where it differs from the reference's, for rev 8:
   analytic video band the cancellations need is the stacked source's at
   phase zero, computed as one convolution by FFT (the filter is the same at
   every sample), the same to 5e-11 of 2e4.
+- **Two of the cleanings.** The reference subtracts each clock line as
+  measured on each 2^16-sample block, and fits the crosstalk's amplitude as
+  a straight line in the video level. Here the clock lines' amplitudes are
+  settled over the blocks around them and the crosstalk's is a quadratic
+  (see "The clock lines" and the crosstalk above), so the cleaned output is
+  not the reference's; with all three left in nothing changes.
 - **The producers.** The chunks are cleaned by four processes, each with its
   own reader and its own clock lines rebuilt from the ones detected (a
   `CrystalLines` keeps a reader and a cache of its own, which neither cross
@@ -769,8 +853,26 @@ The clock lines are detected a quarter into the capture, at most 4 Mi
 samples from its end (the reference's `min(len / 4, len - 2^22)`), where
 there is picture. Every capture is read at positions (`fileio.open_capture`):
 raw, packed (`.lds`, `.r30`, through the decoder's own unpackers) and
-compressed (`.ldf`, `.flac`, through its FLAC reader, which seeks in the
-stream; the reference indexes the FLAC frames itself). stdin is buffered to
+compressed (`.ldf`, `.raw.oga`, `.flac`, through its FLAC reader, which
+seeks in the stream; the reference indexes the FLAC frames itself).
+
+A compressed capture's length is found in the stream, not taken from a
+FLAC header, which a file written through a pipe can leave wrong (one 28 GB
+capture says 16.8 s of a 20-minute stream); a decode that trusted it
+stopped early. A seek can be slow - `ld-compress` writes Ogg FLAC, even
+in a `.ldf`, and on full sides a search of some thirty seeks took from 44 s
+to over an hour before the decode started - so `fileio.compressed_length`
+makes as few as it can, and reads packets rather than decoding them:
+
+- an Ogg stream's duration is the granule of its last page, which the
+  demuxer reads on opening: it is taken, with no seek;
+- a FLAC header's count is checked with one seek, the packets from just
+  before it read to the end;
+- otherwise the end is bracketed from the file's size over the first
+  packets' bytes per sample, and halved down to 2^24 samples (16 seeks on
+  two 20-minute FLAC captures whose headers are wrong, against 27 and 30).
+
+stdin is buffered to
 a temporary 16-bit file first, removed when the run ends, unless resample
 leaves all three in. There is no fallback between the modes: a capture that
 cannot be read at positions, a cleaning that cannot run, or a read-time TBC
@@ -1041,6 +1143,7 @@ it is a measurement of the RF, and it is over long before the decode is.
   RF doubles the edges (on PAL captures of three masters, a held-still
   residual of 5.41 IRE against 3.33 for one capture alone). Those stack
   after the decode, where the pictures, not the carriers, are compared.
+  Nothing checks it; a stacked decode prints a warning saying so.
 - **Only when asked for.** `--tbc_mode resample`, the reference's way, is
   the default whatever the input; the read-time TBC runs only with
   `--tbc_mode read`, which stacking several captures needs. Where it cannot
