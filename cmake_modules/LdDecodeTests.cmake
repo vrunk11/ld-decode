@@ -715,15 +715,21 @@ foreach(cut IN LISTS VITS_RADIUS_NTSC_CUTS)
     add_vits_radius_cut(${cut} NTSC)
 endforeach()
 
-# The PAL radius cuts again, decoded as a user decodes them: the RF cleaned
-# (the clock lines and the analog audio carriers' crosstalk taken out, the
-# default; no VITS_DECODE_FLAGS).  The sweep above gates rev 8's decode of
-# the RF as it is; this gates what the default decode makes of the same
-# cuts, against its own list, analysis/vits_known_deviations_cleaned.toml.
+# The PAL radius cuts again, decoded as a user decodes them but for the MTF
+# servo: the RF cleaned (the clock lines and the analog audio carriers'
+# crosstalk taken out, the default; no VITS_DECODE_FLAGS).  The sweep above
+# gates rev 8's decode of the RF as it is; this gates what the default decode
+# makes of the same cuts, against its own list,
+# analysis/vits_known_deviations_cleaned.toml.
 # Neither list stands in for the other: the cleaning moves readings both
 # ways (three --no_* deviations of domesday-ds2-community-north pass here,
 # and taking the LD-V4300D's clock out of industrial-lv-side1-inner moves a
 # 2T reading under its band, as rev 8's --V4300D_coherent_subtract does).
+# The MTF servo is held here (--no_mtf_servo): it adopts its level in steps,
+# and a cleaning that changes the RF by a hair can send it to the next one and
+# move the 2T pulse and the chroma by a large part of their bands, so the lane
+# would judge the servo's step rather than the cleaning.  The sweep above
+# judges the servo, where it runs on the RF as it is.
 # The manifest and the lists name a capture by its file's basename, so the
 # decodes go to testout/cleaned/ under the cut's own name.
 file(MAKE_DIRECTORY ${CMAKE_BINARY_DIR}/testout/cleaned)
@@ -732,7 +738,7 @@ function(add_vits_cleaned_cut label)
     add_test(
         NAME decode-${label}-cleaned-cvbs
         COMMAND ${CMAKE_SOURCE_DIR}/ld-decode
-            --cvbs --PAL --exact-speculation
+            --cvbs --PAL --exact-speculation --no_mtf_servo
             ${TESTDATA_DIR}/radius/${label}.ldf
             ${CMAKE_BINARY_DIR}/testout/cleaned/${label}
         WORKING_DIRECTORY ${CMAKE_BINARY_DIR}
@@ -758,7 +764,42 @@ function(add_vits_cleaned_cut label)
         PASS_REGULAR_EXPRESSION "VITS CONFORMANCE: (PASS|SKIPPED)"
         TIMEOUT 600
     )
+
+    # Whether the cleaning added noise: the same cut decoded alike with the
+    # RF as it is, and the two decodes' blank lines compared within the
+    # video band, frame by frame (analysis/cleaning_noise.py).  The VITS
+    # checks judge levels and responses; this is the one that says whether
+    # the picture got noisier.
+    add_test(
+        NAME decode-${label}-as-it-is-cvbs
+        COMMAND ${CMAKE_SOURCE_DIR}/ld-decode
+            --cvbs --PAL --exact-speculation --no_mtf_servo ${VITS_DECODE_FLAGS}
+            ${TESTDATA_DIR}/radius/${label}.ldf
+            ${CMAKE_BINARY_DIR}/testout/cleaned-as-it-is/${label}
+        WORKING_DIRECTORY ${CMAKE_BINARY_DIR}
+    )
+    set_tests_properties(decode-${label}-as-it-is-cvbs PROPERTIES
+        LABELS "functional;slow;vits"
+        FIXTURES_SETUP ${label}-as-it-is-cvbs
+        TIMEOUT 1800
+    )
+
+    add_test(
+        NAME cleaning-noise-${label}
+        COMMAND ${Python3_EXECUTABLE} ${ANALYSIS_DIR}/cleaning_noise.py
+            ${CMAKE_BINARY_DIR}/testout/cleaned/${label}.cvbs
+            ${CMAKE_BINARY_DIR}/testout/cleaned-as-it-is/${label}.cvbs
+        WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+    )
+    set_tests_properties(cleaning-noise-${label} PROPERTIES
+        LABELS "functional;vits"
+        FIXTURES_REQUIRED "${label}-cleaned-cvbs;${label}-as-it-is-cvbs"
+        PASS_REGULAR_EXPRESSION "CLEANING NOISE: (PASS|SKIPPED)"
+        TIMEOUT 600
+    )
 endfunction()
+
+file(MAKE_DIRECTORY ${CMAKE_BINARY_DIR}/testout/cleaned-as-it-is)
 
 foreach(cut IN LISTS VITS_RADIUS_PAL_CUTS)
     add_vits_cleaned_cut(${cut})
